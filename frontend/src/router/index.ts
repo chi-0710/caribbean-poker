@@ -1,9 +1,10 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
-import AuthView from '../views/AuthView.vue'
-import HistoryView from '../views/HistoryView.vue'
-import LobbyView from '../views/LobbyView.vue'
-import RoomView from '../views/RoomView.vue'
+
+const AuthView = () => import('../views/AuthView.vue')
+const HistoryView = () => import('../views/HistoryView.vue')
+const LobbyView = () => import('../views/LobbyView.vue')
+const RoomView = () => import('../views/RoomView.vue')
 
 /**
  * Validate redirect targets to prevent open redirects.

@@ -31,6 +31,7 @@ python server.py
 cd frontend
 npm run dev        # 玩家端 http://localhost:5173
 # npm run dev:admin # 管理端 http://localhost:5174
+# npm run build:admin # 若直接通过 8002 端口访问管理端静态页，请先构建 dist-admin
 ```
 打开浏览器访问 `http://localhost:5173`（可多开 2~7 个无痕/不同浏览器窗口测试多人联机）。
 
