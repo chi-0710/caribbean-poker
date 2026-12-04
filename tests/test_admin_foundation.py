@@ -443,22 +443,31 @@ async def test_table_and_room_manager_admin_controls_and_anti_cheat(isolated_db)
     await table.handle_place_ante(p2_u.id, 50)
     assert table.phase == "ACTION"
 
-    # 4. Admin live snapshot exposes full dealer and player hands + live hand ranks during ACTION
+    # 4. Admin live snapshot masks unsettled ACTION hole cards by default (anti-cheat)
     snap = table.get_admin_snapshot()
     assert snap["phase"] == "ACTION"
+    assert snap["live_cards_masked"] is True
     assert snap["dealer"] is not None
-    assert snap["dealer"]["cards"] == list(table.dealer.cards)
-    assert len(snap["dealer"]["cards"]) == 5
-    assert all(c is not None for c in snap["dealer"]["cards"])
-    assert snap["dealer"]["hand_rank"]
-    assert isinstance(snap["dealer"]["qualified"], bool)
+    assert snap["dealer"]["cards"] == [table.dealer.cards[0], None, None, None, None]
+    assert snap["dealer"]["hand_rank"] is None
+    assert snap["dealer"]["qualified"] is None
     for seat in snap["players"]:
+        if seat is not None:
+            assert seat["cards"] == [None, None, None, None, None]
+            assert seat["hand_rank"] is None
+
+    # Explicit opt-in expose_live_cards=True reveals full hands + live hand ranks during ACTION
+    snap_exposed = table.get_admin_snapshot(expose_live_cards=True)
+    assert snap_exposed["live_cards_masked"] is False
+    assert snap_exposed["dealer"] is not None
+    assert snap_exposed["dealer"]["cards"] == list(table.dealer.cards)
+    assert snap_exposed["dealer"]["hand_rank"]
+    assert isinstance(snap_exposed["dealer"]["qualified"], bool)
+    for seat in snap_exposed["players"]:
         if seat is not None:
             p_state = table.players[seat["seat_no"]]
             assert p_state is not None
             assert seat["cards"] == list(p_state.cards)
-            assert len(seat["cards"]) == 5
-            assert all(c is not None for c in seat["cards"])
             assert seat["hand_rank"]
 
     # 5. Active round conflicts: config rule change, chip adjust, kick all rejected with AdminConflictError

@@ -81,6 +81,7 @@ def _build_room_summary(
         dealer_min_chips=room.dealer_min_chips,
         max_loss_per_round=room.max_loss_per_round,
         betting_timeout_seconds=room.betting_timeout_seconds,
+        room_type=room.room_type,
         status=room.status,
         created_at=room.created_at,
         is_private=room.password_hash is not None,
@@ -235,7 +236,7 @@ async def api_start_practice_room(
 
     practice_room: Room | None = None
     for rm in owned_rooms:
-        if "单人练习" not in rm.name:
+        if rm.room_type != "practice":
             continue
         tbl = room_manager.get_table(rm.id)
         if tbl is None or (tbl.phase == "WAITING" and not tbl.closed):
@@ -253,7 +254,7 @@ async def api_start_practice_room(
             betting_timeout_seconds=25,
             password=f"pr{secrets.token_hex(6)}",
         )
-        practice_room = await create_room(db, create_req, current_user.id)
+        practice_room = await create_room(db, create_req, current_user.id, room_type="practice")
     else:
         # Update practice room stakes if idle and level changed
         if (

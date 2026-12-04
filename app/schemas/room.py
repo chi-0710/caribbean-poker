@@ -72,6 +72,7 @@ class RoomSummary(BaseModel):
     dealer_min_chips: int
     max_loss_per_round: int | None = None
     betting_timeout_seconds: int = 20
+    room_type: str = "normal"
     status: str
     created_at: UTCDatetime
     is_private: bool = False

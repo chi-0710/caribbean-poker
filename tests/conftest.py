@@ -29,6 +29,7 @@ from app.security import (
     login_attempt_tracker,
     token_revocation_store,
 )
+from app.services.admin_service import reset_table_inspect_audit_cache
 
 
 # Allow pure-MySQL BigInteger primary keys to run against isolated tmp SQLite DBs in tests,
@@ -75,6 +76,7 @@ def _isolate_test_state(monkeypatch: pytest.MonkeyPatch):
     admin_login_attempt_tracker.reset()
     admin_token_revocation_store.reset()
     captcha_store.reset()
+    reset_table_inspect_audit_cache()
     yield
     auth_rate_limiter.reset()
     captcha_rate_limiter.reset()
@@ -87,3 +89,4 @@ def _isolate_test_state(monkeypatch: pytest.MonkeyPatch):
     admin_login_attempt_tracker.reset()
     admin_token_revocation_store.reset()
     captcha_store.reset()
+    reset_table_inspect_audit_cache()

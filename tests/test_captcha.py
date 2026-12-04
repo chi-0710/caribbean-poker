@@ -84,6 +84,9 @@ def test_captcha_store_svg_single_use_expiry_scene_and_eviction(
     assert data_uri.startswith("data:image/svg+xml;base64,")
     svg = base64.b64decode(data_uri.split(",", 1)[1]).decode("utf-8")
     assert "<svg" in svg and "</svg>" in svg
+    assert "<text" not in svg
+    assert "<path " in svg
+    assert "K7M9" not in svg
 
     ok, msg = store.verify_and_consume(
         str(ch["captcha_id"]), "  k7m9 ", expected_scene="login", now=1010.0

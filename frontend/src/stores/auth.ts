@@ -21,17 +21,42 @@ export const useAuthStore = defineStore('auth', () => {
   const initialized = ref(false)
   const reliefStatus = ref<ReliefStatus | null>(null)
   const claimingRelief = ref(false)
+  const sessionNotice = ref<string | null>(null)
 
   const isAuthenticated = computed(() => Boolean(token.value))
   const isGuest = computed(() =>
     Boolean(user.value?.is_guest || user.value?.username?.toLowerCase().startsWith('guest_'))
   )
 
+  function setSessionNotice(msg: string | null) {
+    sessionNotice.value = msg
+  }
+
+  function consumeSessionNotice(): string | null {
+    const msg = sessionNotice.value
+    sessionNotice.value = null
+    return msg
+  }
+
+  function resolveInvalidSessionError(err: unknown): { invalid: boolean; reason: string | null } {
+    if (!axios.isAxiosError(err)) return { invalid: false, reason: null }
+    const status = err.response?.status
+    const detail = typeof err.response?.data?.detail === 'string' ? err.response.data.detail : ''
+    if (status === 401) {
+      return { invalid: true, reason: null }
+    }
+    if (status === 403 && detail.includes('账号已被封禁')) {
+      return { invalid: true, reason: detail }
+    }
+    return { invalid: false, reason: null }
+  }
+
   function setSession(newToken: string, profile: UserProfile) {
     clearAllRoomTokens()
     token.value = newToken
     user.value = profile
     reliefStatus.value = null
+    sessionNotice.value = null
     localStorage.setItem(TOKEN_STORAGE_KEY, newToken)
   }
 
@@ -63,8 +88,10 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       user.value = await fetchMeApi()
     } catch (err) {
-      if (axios.isAxiosError(err) && err.response?.status === 401) {
+      const check = resolveInvalidSessionError(err)
+      if (check.invalid) {
         clearLocalSession()
+        if (check.reason) setSessionNotice(check.reason)
       }
     }
   }
@@ -74,8 +101,10 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       user.value = await fetchMeApi()
     } catch (err) {
-      if (axios.isAxiosError(err) && err.response?.status === 401) {
+      const check = resolveInvalidSessionError(err)
+      if (check.invalid) {
         clearLocalSession()
+        if (check.reason) setSessionNotice(check.reason)
       }
       throw err
     }
@@ -194,8 +223,11 @@ export const useAuthStore = defineStore('auth', () => {
     initialized,
     reliefStatus,
     claimingRelief,
+    sessionNotice,
     isAuthenticated,
     isGuest,
+    setSessionNotice,
+    consumeSessionNotice,
     init,
     refreshMe,
     refreshReliefStatus,

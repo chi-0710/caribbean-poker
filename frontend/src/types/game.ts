@@ -55,6 +55,7 @@ export interface RoomSummary {
   dealer_min_chips: number
   max_loss_per_round: number | null
   betting_timeout_seconds: number
+  room_type?: string
   status: string
   created_at: string
   has_dealer: boolean

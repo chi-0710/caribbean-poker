@@ -47,5 +47,9 @@ async def init_db(target_engine: AsyncEngine | None = None) -> None:
     import app.models  # noqa: F401
 
     eng = target_engine or engine
+    # In production MySQL (DEBUG=false), Alembic manages schema migrations;
+    # keep auto-create active in DEBUG, explicit opt-in, or isolated SQLite tests.
+    if not settings.should_auto_create_tables and eng.dialect.name != "sqlite":
+        return
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

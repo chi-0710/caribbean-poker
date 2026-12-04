@@ -56,7 +56,7 @@ class SecurityHeadersMiddleware:
                 headers = MutableHeaders(scope=message)
                 for header_name, header_value in self._STATIC_HEADERS:
                     headers.setdefault(header_name, header_value)
-                if path.startswith("/api/"):
+                if path.startswith("/api/") or path.startswith("/v2/admin/api/"):
                     headers.setdefault("Cache-Control", "no-store")
                 if is_https:
                     headers.setdefault(
@@ -74,13 +74,19 @@ async def _idle_cleanup_loop() -> None:
         await room_manager.cleanup_idle_tables()
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def run_shared_startup() -> None:
+    """Run one-time shared DB initialization & reconciliation safely before serving."""
     await database.init_db()
     async with database.AsyncSessionLocal() as db:
         await ensure_default_rooms(db)
         await reconcile_unfinished_rounds(db)
         await ensure_bootstrap_admin(db)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    if not getattr(_app.state, "shared_startup_done", False):
+        await run_shared_startup()
     cleanup_task = asyncio.create_task(_idle_cleanup_loop())
     try:
         yield

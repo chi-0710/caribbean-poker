@@ -118,9 +118,9 @@ const api = axios.create({
   timeout: 15000,
 })
 
-let unauthorizedHandler: (() => void) | null = null
+let unauthorizedHandler: ((reason?: string) => void) | null = null
 
-export function registerUnauthorizedHandler(handler: () => void) {
+export function registerUnauthorizedHandler(handler: (reason?: string) => void) {
   unauthorizedHandler = handler
 }
 
@@ -137,13 +137,16 @@ api.interceptors.response.use(
   (error) => {
     const status = error?.response?.status
     const url: string = error?.config?.url ?? ''
+    const detail: string =
+      typeof error?.response?.data?.detail === 'string' ? error.response.data.detail : ''
+    const isBannedResponse = status === 403 && detail.includes('账号已被封禁')
     if (
-      status === 401 &&
+      (status === 401 || isBannedResponse) &&
       !url.includes('/auth/login') &&
       !url.includes('/auth/register') &&
       !url.includes('/auth/logout')
     ) {
-      unauthorizedHandler?.()
+      unauthorizedHandler?.(isBannedResponse ? detail : undefined)
     }
     return Promise.reject(error)
   }

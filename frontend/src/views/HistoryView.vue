@@ -421,11 +421,19 @@ onMounted(loadAllData)
                 >
                   YOU
                 </span>
-                <span class="text-slate-300">{{ p.hand_rank }} · {{ p.action === 'call' ? '跟注' : '弃牌' }}</span>
+                <span class="text-slate-300">{{ p.hand_rank || '已盖牌' }} · {{ p.action === 'call' ? '跟注' : '弃牌' }}</span>
                 <span class="font-mono text-slate-400">底注 {{ p.ante_amount }} / 加注 {{ p.bet_amount }}</span>
               </div>
               <div class="flex items-center gap-1">
-                <PlayingCard v-for="(c, i) in p.cards" :key="i" :code="c" size="sm" />
+                <template v-if="p.cards.length > 0">
+                  <PlayingCard v-for="(c, i) in p.cards" :key="i" :code="c" size="sm" />
+                </template>
+                <span
+                  v-else
+                  class="text-[11px] text-slate-500 italic px-2 py-0.5 rounded bg-black/25 border border-white/5"
+                >
+                  弃牌未亮牌
+                </span>
               </div>
               <div
                 class="font-mono font-black text-sm px-2.5 py-0.5 rounded-lg"

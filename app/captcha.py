@@ -3,6 +3,9 @@ Zero-dependency server-side SVG CAPTCHA generator and single-use challenge store
 
 Security properties:
 - Unambiguous 32-character alphanumeric alphabet (excludes 0/O/1/I/l).
+- Characters are rendered strictly as randomized quadratic-Bezier vector `<path>` glyphs
+  with per-render affine distortion and vertex jitter (zero `<text>` nodes, preventing
+  trivial base64/regex extraction without OCR).
 - Answers are never stored in plaintext; stored as per-challenge HMAC-SHA256 digests.
 - Single-use burn-on-verify: every verification attempt atomically pops the challenge
   from memory regardless of pass/fail, eliminating brute-force & replay attacks.
@@ -14,6 +17,7 @@ Security properties:
 import base64
 import hashlib
 import hmac
+import math
 import secrets
 import threading
 import time
@@ -52,15 +56,191 @@ _LINE_COLORS = (
     "rgba(56,189,248,0.28)",
     "rgba(244,114,182,0.26)",
 )
-_SUIT_MARKS = ("♠", "♥", "♦", "♣")
+
+# Normalized multi-stroke vector glyphs on a [0..10] x [0..14] grid for all 32 alphabet chars.
+_GlyphStroke = tuple[tuple[float, float], ...]
+_GLYPH_STROKES: dict[str, tuple[_GlyphStroke, ...]] = {
+    "2": (
+        ((1.2, 3.2), (3.0, 0.8), (6.8, 0.8), (8.8, 2.8), (8.6, 5.4), (1.2, 13.2), (9.2, 13.2)),
+    ),
+    "3": (
+        ((1.4, 2.4), (3.4, 0.8), (7.2, 0.8), (8.8, 2.8), (8.2, 5.6), (4.8, 6.8)),
+        ((4.8, 6.8), (8.6, 8.0), (9.0, 11.2), (7.0, 13.2), (3.0, 13.2), (1.2, 11.4)),
+    ),
+    "4": (
+        ((7.2, 0.8), (1.2, 9.4), (9.2, 9.4)),
+        ((7.2, 0.8), (7.2, 13.2)),
+    ),
+    "5": (
+        ((8.8, 0.8), (2.0, 0.8), (1.6, 6.2), (6.8, 6.2), (9.0, 8.2), (8.8, 11.4), (6.6, 13.2), (2.6, 13.2), (1.2, 11.6)),
+    ),
+    "6": (
+        ((8.4, 2.0), (5.6, 0.8), (2.4, 2.6), (1.4, 7.6), (2.4, 12.0), (5.4, 13.2), (8.4, 11.6), (8.6, 8.4), (5.8, 6.6), (1.6, 7.8)),
+    ),
+    "7": (
+        ((1.2, 0.8), (9.2, 0.8), (3.8, 13.2)),
+    ),
+    "8": (
+        ((5.0, 6.6), (2.2, 5.4), (1.8, 2.8), (3.6, 0.8), (6.4, 0.8), (8.2, 2.8), (7.8, 5.4), (5.0, 6.6)),
+        ((5.0, 6.6), (1.8, 8.0), (1.4, 11.0), (3.4, 13.2), (6.6, 13.2), (8.6, 11.0), (8.2, 8.0), (5.0, 6.6)),
+    ),
+    "9": (
+        ((8.4, 6.2), (4.6, 7.4), (1.6, 5.6), (1.6, 2.6), (4.6, 0.8), (7.8, 2.4), (8.6, 6.4), (7.4, 11.4), (4.8, 13.2), (2.0, 12.2)),
+    ),
+    "A": (
+        ((1.0, 13.2), (5.0, 0.8), (9.0, 13.2)),
+        ((2.5, 9.2), (7.5, 9.2)),
+    ),
+    "B": (
+        ((1.6, 0.8), (1.6, 13.2)),
+        ((1.6, 0.8), (6.4, 0.8), (8.4, 2.4), (8.2, 5.0), (6.2, 6.6), (1.6, 6.6)),
+        ((1.6, 6.6), (6.6, 6.6), (8.8, 8.4), (8.6, 11.6), (6.4, 13.2), (1.6, 13.2)),
+    ),
+    "C": (
+        ((8.8, 2.6), (6.6, 0.8), (3.4, 1.0), (1.4, 4.0), (1.4, 10.0), (3.4, 13.0), (6.6, 13.2), (8.8, 11.4)),
+    ),
+    "D": (
+        ((1.6, 0.8), (1.6, 13.2)),
+        ((1.6, 0.8), (5.8, 0.8), (8.4, 3.2), (8.8, 7.0), (8.4, 10.8), (5.8, 13.2), (1.6, 13.2)),
+    ),
+    "E": (
+        ((8.6, 0.8), (1.6, 0.8), (1.6, 13.2), (8.6, 13.2)),
+        ((1.6, 6.8), (7.4, 6.8)),
+    ),
+    "F": (
+        ((8.6, 0.8), (1.6, 0.8), (1.6, 13.2)),
+        ((1.6, 6.8), (7.4, 6.8)),
+    ),
+    "G": (
+        ((8.8, 2.6), (6.6, 0.8), (3.4, 1.0), (1.4, 4.0), (1.4, 10.0), (3.4, 13.0), (6.8, 13.2), (8.8, 11.0), (8.8, 7.4), (5.4, 7.4)),
+    ),
+    "H": (
+        ((1.6, 0.8), (1.6, 13.2)),
+        ((8.4, 0.8), (8.4, 13.2)),
+        ((1.6, 6.8), (8.4, 6.8)),
+    ),
+    "J": (
+        ((3.4, 0.8), (8.6, 0.8)),
+        ((7.4, 0.8), (7.4, 10.4), (6.0, 13.0), (3.4, 13.2), (1.6, 11.2)),
+    ),
+    "K": (
+        ((1.6, 0.8), (1.6, 13.2)),
+        ((8.6, 0.8), (1.8, 7.4)),
+        ((3.8, 5.8), (8.8, 13.2)),
+    ),
+    "L": (
+        ((1.8, 0.8), (1.8, 13.2), (8.8, 13.2)),
+    ),
+    "M": (
+        ((1.0, 13.2), (1.0, 0.8), (5.0, 8.2), (9.0, 0.8), (9.0, 13.2)),
+    ),
+    "N": (
+        ((1.4, 13.2), (1.4, 0.8), (8.6, 13.2), (8.6, 0.8)),
+    ),
+    "P": (
+        ((1.6, 13.2), (1.6, 0.8), (6.4, 0.8), (8.6, 2.4), (8.6, 5.6), (6.4, 7.4), (1.6, 7.4)),
+    ),
+    "Q": (
+        ((5.0, 0.8), (2.2, 2.0), (1.2, 7.0), (2.2, 12.0), (5.0, 13.2), (7.8, 12.0), (8.8, 7.0), (7.8, 2.0), (5.0, 0.8)),
+        ((6.0, 9.6), (9.2, 13.6)),
+    ),
+    "R": (
+        ((1.6, 13.2), (1.6, 0.8), (6.4, 0.8), (8.6, 2.4), (8.6, 5.4), (6.4, 7.2), (1.6, 7.2)),
+        ((5.2, 7.2), (8.8, 13.2)),
+    ),
+    "S": (
+        ((8.4, 2.4), (6.4, 0.8), (3.2, 1.0), (1.6, 2.8), (2.2, 5.4), (5.0, 6.8), (7.8, 8.2), (8.6, 10.8), (6.8, 13.0), (3.4, 13.2), (1.4, 11.4)),
+    ),
+    "T": (
+        ((1.0, 0.8), (9.0, 0.8)),
+        ((5.0, 0.8), (5.0, 13.2)),
+    ),
+    "U": (
+        ((1.4, 0.8), (1.4, 9.6), (2.8, 12.6), (5.0, 13.2), (7.2, 12.6), (8.6, 9.6), (8.6, 0.8)),
+    ),
+    "V": (
+        ((1.0, 0.8), (5.0, 13.2), (9.0, 0.8)),
+    ),
+    "W": (
+        ((0.8, 0.8), (2.6, 13.2), (5.0, 5.2), (7.4, 13.2), (9.2, 0.8)),
+    ),
+    "X": (
+        ((1.4, 0.8), (8.6, 13.2)),
+        ((8.6, 0.8), (1.4, 13.2)),
+    ),
+    "Y": (
+        ((1.2, 0.8), (5.0, 6.8), (8.8, 0.8)),
+        ((5.0, 6.8), (5.0, 13.2)),
+    ),
+    "Z": (
+        ((1.4, 0.8), (8.6, 0.8), (1.4, 13.2), (8.6, 13.2)),
+    ),
+}
 
 
 def _rand_int(low: int, high: int) -> int:
     return low + secrets.randbelow(high - low + 1)
 
 
+def _rand_float(low: float, high: float) -> float:
+    return low + (secrets.randbelow(10_001) / 10_000.0) * (high - low)
+
+
+def _stroke_to_bezier_d(points: list[tuple[float, float]]) -> str:
+    if not points:
+        return ""
+    x0, y0 = points[0]
+    segs = [f"M{x0:.1f},{y0:.1f}"]
+    for idx in range(1, len(points)):
+        px, py = points[idx - 1]
+        nx, ny = points[idx]
+        mx = (px + nx) * 0.5 + _rand_float(-0.55, 0.55)
+        my = (py + ny) * 0.5 + _rand_float(-0.55, 0.55)
+        segs.append(f"Q{mx:.1f},{my:.1f} {nx:.1f},{ny:.1f}")
+    return " ".join(segs)
+
+
+def _build_glyph_path_elements(
+    ch: str,
+    *,
+    cx: float,
+    cy: float,
+    color: str,
+) -> list[str]:
+    strokes = _GLYPH_STROKES.get(ch.upper(), ())
+    if not strokes:
+        return []
+    sx = _rand_float(1.95, 2.30)
+    sy = _rand_float(1.80, 2.10)
+    angle = math.radians(_rand_float(-18.0, 18.0))
+    cos_r = math.cos(angle)
+    sin_r = math.sin(angle)
+    shear = _rand_float(-0.18, 0.18)
+    stroke_w = _rand_float(3.0, 3.5)
+
+    elements: list[str] = []
+    for stroke in strokes:
+        transformed: list[tuple[float, float]] = []
+        for px, py in stroke:
+            lx = (px - 5.0) * sx
+            ly = (py - 7.0) * sy
+            lx = lx + ly * shear
+            rx = lx * cos_r - ly * sin_r + cx + _rand_float(-0.50, 0.50)
+            ry = lx * sin_r + ly * cos_r + cy + _rand_float(-0.50, 0.50)
+            transformed.append((rx, ry))
+        d = _stroke_to_bezier_d(transformed)
+        # Outer dark shadow + inner high-contrast glyph stroke (zero <text> elements)
+        elements.append(
+            f'<path d="{d}" fill="none" stroke="rgba(2,6,23,0.72)" '
+            f'stroke-width="{stroke_w + 1.9:.1f}" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<path d="{d}" fill="none" stroke="{color}" '
+            f'stroke-width="{stroke_w:.1f}" stroke-linecap="round" stroke-linejoin="round"/>'
+        )
+    return elements
+
+
 def render_svg_captcha(code: str, *, theme: CaptchaTheme = "casino") -> str:
-    """Render a high-contrast distorted SVG image encoded as a safe base64 data URI."""
+    """Render a high-contrast distorted vector-path SVG image encoded as a safe base64 data URI."""
     width = 148
     height = 48
     bg_start, bg_end, grid_stroke = (
@@ -91,15 +271,14 @@ def render_svg_captcha(code: str, *, theme: CaptchaTheme = "casino") -> str:
             f'<line x1="0" y1="{gy}" x2="{width}" y2="{gy}" stroke="{grid_stroke}" stroke-width="1"/>'
         )
 
-    # Faint card-suit watermarks in background
+    # Faint geometric diamond watermarks in background (pure paths, no <text>)
     for _ in range(3):
-        suit = secrets.choice(_SUIT_MARKS)
-        sx = _rand_int(10, width - 16)
-        sy = _rand_int(14, height - 6)
-        srot = _rand_int(-35, 35)
+        dx = _rand_int(14, width - 14)
+        dy = _rand_int(10, height - 10)
+        dr = _rand_int(4, 7)
         parts.append(
-            f'<text x="{sx}" y="{sy}" font-size="13" fill="rgba(251,191,36,0.11)" '
-            f'transform="rotate({srot} {sx} {sy})">{suit}</text>'
+            f'<path d="M{dx},{dy - dr} L{dx + dr},{dy} L{dx},{dy + dr} L{dx - dr},{dy} Z" '
+            f'fill="rgba(251,191,36,0.10)"/>'
         )
 
     # Curved Bezier interference arcs (behind characters)
@@ -119,22 +298,21 @@ def render_svg_captcha(code: str, *, theme: CaptchaTheme = "casino") -> str:
             f'fill="none" stroke="{stroke}" stroke-width="{sw:.1f}" stroke-linecap="round"/>'
         )
 
-    # Distorted characters
-    step = (width - 28) / max(len(code), 1)
+    # Distorted vector-path characters (no plaintext <text> nodes)
+    char_count = max(len(code), 1)
+    step = (width - 24) / char_count
+    glyph_elements: list[str] = []
     for idx, ch in enumerate(code):
-        cx = int(18 + idx * step + _rand_int(-2, 4))
-        cy = _rand_int(31, 36)
-        rot = _rand_int(-22, 22)
-        skew = _rand_int(-10, 10)
-        fsize = _rand_int(25, 29)
+        cx = 12.0 + (idx + 0.5) * step + _rand_float(-2.0, 2.0)
+        cy = _rand_float(22.5, 25.5)
         color = secrets.choice(palette)
-        parts.append(
-            f'<text x="{cx}" y="{cy}" '
-            f'font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" '
-            f'font-size="{fsize}" font-weight="900" fill="{color}" '
-            f'stroke="rgba(2,6,23,0.65)" stroke-width="0.9" paint-order="stroke" '
-            f'transform="rotate({rot} {cx} {cy}) skewX({skew})">{ch}</text>'
-        )
+        glyph_elements.extend(_build_glyph_path_elements(ch, cx=cx, cy=cy, color=color))
+
+    # Shuffle stroke emission order so path index does not reveal character order
+    for i in range(len(glyph_elements) - 1, 0, -1):
+        j = secrets.randbelow(i + 1)
+        glyph_elements[i], glyph_elements[j] = glyph_elements[j], glyph_elements[i]
+    parts.extend(glyph_elements)
 
     # Foreground light noise curve + dots
     fx1 = _rand_int(4, 24)

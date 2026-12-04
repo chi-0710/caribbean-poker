@@ -888,8 +888,14 @@ onBeforeUnmount(() => {
                   <div v-if="tableSnapshot.notice" class="text-slate-400">
                     牌桌提示：{{ tableSnapshot.notice }}
                   </div>
-                  <div class="text-[11px] text-amber-300/80">
-                    监管模式：实时牌桌已展示庄家与全部参战闲家的完整手牌及实时牌型（仅限后台管理员可见）。
+                  <div
+                    v-if="tableSnapshot.live_cards_masked !== false"
+                    class="text-[11px] text-emerald-300/85"
+                  >
+                    防作弊脱敏模式：进行中对局仅展示庄家 1 张明牌，其余暗牌与实时牌型已隐藏，摊牌结算后完整展示。
+                  </div>
+                  <div v-else class="text-[11px] text-amber-300/90">
+                    ⚠️ 监管透视模式（ADMIN_EXPOSE_LIVE_CARDS=true）：展示实时底牌与牌型，所有查看行为均写入审计日志。
                   </div>
                 </div>
 

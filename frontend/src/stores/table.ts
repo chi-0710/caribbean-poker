@@ -1560,8 +1560,26 @@ export const useTableStore = defineStore('table', () => {
         return
       }
       if (event.code === 4003) {
-        const kickReason = event.reason?.trim()
+        const kickReason = event.reason?.trim() || ''
+        const isSessionRevoked =
+          kickReason === 'User banned' ||
+          kickReason === 'Token revoked' ||
+          kickReason.includes('封禁') ||
+          kickReason.includes('重置密码') ||
+          kickReason.includes('凭证已失效')
         disconnect()
+        if (isSessionRevoked) {
+          const notice =
+            kickReason === 'User banned'
+              ? '账号已被管理员封禁'
+              : kickReason === 'Token revoked'
+                ? '登录凭证已失效，请重新登录'
+                : kickReason
+          void authStore.logout({ notifyServer: false })
+          authStore.setSessionNotice(notice)
+          void router.push({ name: 'auth' })
+          return
+        }
         showError(kickReason || '当前访问来源未被服务端允许，已断开牌桌连接')
         if (kickReason) {
           void router.push({ name: 'lobby' })

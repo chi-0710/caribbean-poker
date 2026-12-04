@@ -17,9 +17,10 @@ DIST_ADMIN_DIR = Path(__file__).resolve().parent / "frontend" / "dist-admin"
 
 @asynccontextmanager
 async def admin_lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    await database.init_db()
-    async with database.AsyncSessionLocal() as db:
-        await ensure_bootstrap_admin(db)
+    if not getattr(_app.state, "shared_startup_done", False):
+        await database.init_db()
+        async with database.AsyncSessionLocal() as db:
+            await ensure_bootstrap_admin(db)
     yield
 
 
@@ -49,10 +50,18 @@ admin_app.add_middleware(
 admin_app.add_middleware(SecurityHeadersMiddleware)
 
 admin_app.include_router(admin_router)
+# Also expose admin API under /v2/admin/api/admin/* so dist-admin bundles built with
+# VITE_ADMIN_BASE_PATH=/v2/admin/ work directly on port 8002 without requiring Nginx rewrites.
+admin_app.include_router(admin_router, prefix="/v2/admin", include_in_schema=False)
 
 
 @admin_app.api_route(
     "/api/{rest:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+    include_in_schema=False,
+)
+@admin_app.api_route(
+    "/v2/admin/api/{rest:path}",
     methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
     include_in_schema=False,
 )
@@ -64,7 +73,12 @@ async def unknown_admin_api(rest: str) -> None:
 @admin_app.get("/{full_path:path}", include_in_schema=False)
 async def serve_admin_spa(full_path: str) -> FileResponse:
     normalized = full_path.lstrip("/")
-    if normalized == "api" or normalized.startswith("api/"):
+    if (
+        normalized == "api"
+        or normalized.startswith("api/")
+        or normalized == "v2/admin/api"
+        or normalized.startswith("v2/admin/api/")
+    ):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
 
     dist_root = DIST_ADMIN_DIR.resolve()

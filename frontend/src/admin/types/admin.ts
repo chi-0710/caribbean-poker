@@ -174,6 +174,7 @@ export interface AdminRoomItem {
   dealer_min_chips: number
   max_loss_per_round: number | null
   betting_timeout_seconds: number
+  room_type?: string
   status: string
   is_private: boolean
   created_by: number | null
@@ -277,6 +278,7 @@ export interface AdminTableSnapshot {
   dealer_min_chips: number
   max_loss_per_round: number | null
   betting_timeout_seconds: number
+  live_cards_masked?: boolean
   online_connections: number
   online_user_ids: number[]
   dealer: AdminTableDealerSeat | null

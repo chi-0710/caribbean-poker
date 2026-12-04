@@ -20,15 +20,17 @@ conda activate caribbean-poker
 ```
 > 请在 `.env` 中配置 MySQL 异步连接串 `DATABASE_URL`（格式：`mysql+aiomysql://user:password@127.0.0.1:3306/caribbean_poker?charset=utf8mb4`），首次启动前可执行 `alembic upgrade head` 初始化表结构。
 
-### 2. 启动后端（端口 `8000`）
+### 2. 启动后端（双端口：玩家端 `8001` + 管理端 `8002`）
 ```bash
-uvicorn main:app --reload --host 127.0.0.1 --port 8000
+python server.py
 ```
+> 也可仅启动玩家端开发热重载：`uvicorn main:app --reload --host 127.0.0.1 --port 8001`
 
-### 3. 启动前端（端口 `5173`，另开终端）
+### 3. 启动前端（玩家端 `5173` / 管理端 `5174`，另开终端）
 ```bash
 cd frontend
-npm run dev
+npm run dev        # 玩家端 http://localhost:5173
+# npm run dev:admin # 管理端 http://localhost:5174
 ```
 打开浏览器访问 `http://localhost:5173`（可多开 2~7 个无痕/不同浏览器窗口测试多人联机）。
 
@@ -46,22 +48,18 @@ pytest -v
    sudo apt update && sudo apt install -y docker.io docker-compose-v2
    sudo systemctl enable --now docker
    ```
-2. 上传本项目代码到服务器（如 `/opt/caribbean-poker`），在 `deploy/` 目录新建 `.env` 并配置生产密码与密钥：
-   ```env
-   MYSQL_ROOT_PASSWORD=请替换为强密码
-   MYSQL_DATABASE=caribbean_poker
-   MYSQL_USER=poker_user
-   MYSQL_PASSWORD=请替换为强密码
-   SECRET_KEY=请替换为64位随机字符串
-   CORS_ORIGINS=http://你的服务器IP或域名
-   APP_PORT=80
-   ```
-3. 一键构建并启动 MySQL + FastAPI + Vue 3 (Nginx)：
+2. 上传本项目代码到服务器（如 `/opt/caribbean-poker`），复制模板生成 `deploy/.env` 并配置生产密码与密钥：
    ```bash
    cd /opt/caribbean-poker
+   cp deploy/.env.example deploy/.env
+   ```
+   至少替换 `MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`、`SECRET_KEY`、`ADMIN_JWT_SECRET_KEY`（与 `SECRET_KEY` 不同且均 ≥ 32 位）、`ADMIN_BOOTSTRAP_PASSWORD` 与 `CORS_ORIGINS`（填实际访问的 `http(s)://服务器IP或域名`）。
+3. 一键构建并启动 MySQL + FastAPI（双端口）+ Vue 3 (Nginx)：
+   ```bash
    sudo docker compose -f deploy/docker-compose.yml up -d --build
    ```
 4. 在云服务器安全组和防火墙放行 `80`（及配置 HTTPS 后的 `443`）端口，访问 `http://你的服务器IP` 即可开始游戏。
+   - 后台管理端口（默认 `127.0.0.1:8002`）仅绑定宿主机回环地址，推荐通过 SSH 端口转发访问：`ssh -L 8002:127.0.0.1:8002 user@你的服务器IP`，随后本地打开 `http://127.0.0.1:8002`。
 
 > [!IMPORTANT]
 > **单 Worker 部署约束**：实时牌桌状态（`TableEngine`）与 WebSocket 广播器（`InMemoryBroadcaster`）均保存在单进程内存中。部署生产后端时**必须保持单 worker 模式**（不要给 `uvicorn` 传入 `--workers > 1`），否则不同 worker 之间的牌局状态与推送会错乱。如需多实例水平扩展，需先将广播器与牌局状态迁移至 Redis Pub/Sub 等共享存储。

@@ -8,6 +8,7 @@ import uvicorn
 from admin_app import admin_app
 from app.config import Settings, settings
 from main import app as player_app
+from main import run_shared_startup
 
 logger = logging.getLogger(__name__)
 
@@ -76,9 +77,22 @@ async def serve_all(servers: Sequence[uvicorn.Server]) -> None:
                 if other is not srv:
                     other.should_exit = True
 
+    managed_apps = [
+        srv.config.app
+        for srv in servers
+        if getattr(srv, "config", None) is not None
+        and srv.config.app in (player_app, admin_app)
+    ]
+
     try:
+        if len(managed_apps) > 1:
+            await run_shared_startup()
+            for app_obj in managed_apps:
+                app_obj.state.shared_startup_done = True
         await asyncio.gather(*(_run_one(srv) for srv in servers))
     finally:
+        for app_obj in managed_apps:
+            app_obj.state.shared_startup_done = False
         for sig in installed_signals:
             try:
                 loop.remove_signal_handler(sig)

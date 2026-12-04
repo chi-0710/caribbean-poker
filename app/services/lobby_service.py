@@ -95,8 +95,8 @@ async def list_rooms(
         has_dealer = bool(stat.get("has_dealer", False))
         player_count = int(stat.get("player_count", 0))
         phase = str(stat.get("phase", "WAITING"))
-        # Hide private solo practice rooms from other users and hide idle empty practice rooms from cluttering the lobby
-        if is_private and "单人练习" in room.name:
+        # Hide solo practice rooms from other users and hide idle empty practice rooms from cluttering the lobby
+        if room.room_type == "practice":
             if room.created_by != current_user_id:
                 continue
             if phase == "WAITING" and not has_dealer and player_count == 0:
@@ -113,6 +113,7 @@ async def list_rooms(
                 dealer_min_chips=room.dealer_min_chips,
                 max_loss_per_round=room.max_loss_per_round,
                 betting_timeout_seconds=room.betting_timeout_seconds,
+                room_type=room.room_type,
                 status=room.status,
                 created_at=room.created_at,
                 is_private=is_private,
@@ -128,7 +129,13 @@ async def list_rooms(
     return summaries
 
 
-async def create_room(db: AsyncSession, req: RoomCreateRequest, creator_id: int) -> Room:
+async def create_room(
+    db: AsyncSession,
+    req: RoomCreateRequest,
+    creator_id: int,
+    *,
+    room_type: str = "normal",
+) -> Room:
     creator = await db.get(User, creator_id)
     max_per_user = (
         settings.GUEST_MAX_ACTIVE_ROOMS
@@ -169,6 +176,7 @@ async def create_room(db: AsyncSession, req: RoomCreateRequest, creator_id: int)
         dealer_min_chips=req.dealer_min_chips,
         max_loss_per_round=req.max_loss_per_round,
         betting_timeout_seconds=req.betting_timeout_seconds,
+        room_type=room_type,
         status="active",
         password_hash=password_hash,
         password_version=1,
@@ -182,6 +190,29 @@ async def create_room(db: AsyncSession, req: RoomCreateRequest, creator_id: int)
 
 async def get_room_by_id(db: AsyncSession, room_id: int) -> Room | None:
     return await db.scalar(select(Room).where(Room.id == room_id, Room.status == "active"))
+
+
+def _build_history_player_out(
+    p: RoundPlayer,
+    viewer_user_id: int,
+    nickname: str,
+) -> RoundPlayerHistoryOut:
+    """Only reveal cards & hand rank for called hands or the viewer's own hand (muck folded opponents)."""
+    reveal_cards = p.action == "call" or p.user_id == viewer_user_id
+    return RoundPlayerHistoryOut(
+        user_id=p.user_id,
+        nickname=nickname,
+        seat_no=p.seat_no,
+        cards=list(p.cards or []) if reveal_cards else [],
+        ante_amount=p.ante_amount,
+        bet_amount=p.bet_amount,
+        action=p.action,
+        hand_rank=p.hand_rank if reveal_cards else None,
+        expected_profit=p.expected_profit,
+        actual_profit=p.actual_profit,
+        net_profit=p.net_profit,
+        result_code=p.result_code,
+    )
 
 
 async def get_user_round_history(
@@ -243,19 +274,10 @@ async def get_user_round_history(
                 started_at=r.started_at,
                 settled_at=r.settled_at,
                 players=[
-                    RoundPlayerHistoryOut(
-                        user_id=p.user_id,
+                    _build_history_player_out(
+                        p,
+                        viewer_user_id=user_id,
                         nickname=users_map.get(p.user_id, f"User #{p.user_id}"),
-                        seat_no=p.seat_no,
-                        cards=p.cards or [],
-                        ante_amount=p.ante_amount,
-                        bet_amount=p.bet_amount,
-                        action=p.action,
-                        hand_rank=p.hand_rank,
-                        expected_profit=p.expected_profit,
-                        actual_profit=p.actual_profit,
-                        net_profit=p.net_profit,
-                        result_code=p.result_code,
                     )
                     for p in sorted_players
                 ],
@@ -366,6 +388,8 @@ async def get_user_career_stats(
         if result_code == "fold":
             folds += 1
             losses += 1
+            if net_profit < worst_single_loss:
+                worst_single_loss = net_profit
             current_streak = current_streak - 1 if current_streak < 0 else -1
         elif net_profit > 0:
             wins += 1
@@ -527,19 +551,10 @@ async def get_user_round_history_paged(
                 started_at=r.started_at,
                 settled_at=r.settled_at,
                 players=[
-                    RoundPlayerHistoryOut(
-                        user_id=p.user_id,
+                    _build_history_player_out(
+                        p,
+                        viewer_user_id=user_id,
                         nickname=users_map.get(p.user_id, f"User #{p.user_id}"),
-                        seat_no=p.seat_no,
-                        cards=p.cards or [],
-                        ante_amount=p.ante_amount,
-                        bet_amount=p.bet_amount,
-                        action=p.action,
-                        hand_rank=p.hand_rank,
-                        expected_profit=p.expected_profit,
-                        actual_profit=p.actual_profit,
-                        net_profit=p.net_profit,
-                        result_code=p.result_code,
                     )
                     for p in sorted_players
                 ],

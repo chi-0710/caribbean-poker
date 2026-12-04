@@ -561,18 +561,24 @@ async def test_room_password_rotation_settled_round_and_audit_filters(fullstack_
         await table.handle_place_ante(p_id, 50)
         assert table.phase == "ACTION"
 
-        # Admin live snapshot exposes full dealer and player hands during ACTION
+        # Admin live snapshot masks unsettled ACTION hole cards by default (anti-cheat)
         snap = (await a_cli.get(f"/api/admin/tables/{room_id}", headers=a_headers)).json()
+        assert snap["live_cards_masked"] is True
         assert len(snap["dealer"]["cards"]) == 5
-        assert all(c is not None for c in snap["dealer"]["cards"])
-        assert snap["dealer"]["hand_rank"]
-        assert len(snap["players"][0]["cards"]) == 5
-        assert all(c is not None for c in snap["players"][0]["cards"])
-        assert snap["players"][0]["hand_rank"]
+        assert snap["dealer"]["cards"][0] is not None
+        assert snap["dealer"]["cards"][1:] == [None, None, None, None]
+        assert snap["dealer"]["hand_rank"] is None
+        assert snap["players"][0]["cards"] == [None, None, None, None, None]
+        assert snap["players"][0]["hand_rank"] is None
 
-        # Player calls -> settles round
+        # Player calls -> settles round; SHOWDOWN snapshot reveals settled cards
         await table.handle_player_action(p_id, "call")
         assert table.phase == "SHOWDOWN"
+        sd_snap = (await a_cli.get(f"/api/admin/tables/{room_id}", headers=a_headers)).json()
+        assert all(c is not None for c in sd_snap["dealer"]["cards"])
+        assert sd_snap["dealer"]["hand_rank"]
+        assert all(c is not None for c in sd_snap["players"][0]["cards"])
+        assert sd_snap["players"][0]["hand_rank"]
 
         # Query settled rounds via admin API
         rounds_res = await a_cli.get(f"/api/admin/rounds?room_id={room_id}&status=settled", headers=a_headers)

@@ -47,6 +47,7 @@ class Settings(BaseSettings):
         "http://localhost:8002,http://127.0.0.1:8002"
     )
     ADMIN_MAX_CHIP_ADJUST: int = 10_000_000
+    ADMIN_EXPOSE_LIVE_CARDS: bool = False
 
     DATABASE_URL: str = (
         "mysql+aiomysql://poker_user:poker_pass@127.0.0.1:3306/caribbean_poker?charset=utf8mb4"
@@ -54,6 +55,7 @@ class Settings(BaseSettings):
     DB_POOL_SIZE: int = 10
     DB_MAX_OVERFLOW: int = 20
     DB_POOL_RECYCLE: int = 3600
+    DB_AUTO_CREATE_TABLES: bool | None = None
 
     INITIAL_CHIPS: int = 10000
     GUEST_ENABLED: bool = True
@@ -142,6 +144,12 @@ class Settings(BaseSettings):
     @property
     def trusted_proxies_list(self) -> list[str]:
         return [p.strip() for p in self.TRUSTED_PROXIES.split(",") if p.strip()]
+
+    @property
+    def should_auto_create_tables(self) -> bool:
+        if self.DB_AUTO_CREATE_TABLES is not None:
+            return bool(self.DB_AUTO_CREATE_TABLES)
+        return bool(self.DEBUG)
 
 
 @lru_cache

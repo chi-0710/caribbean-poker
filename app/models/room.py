@@ -17,6 +17,7 @@ class Room(Base):
     dealer_min_chips: Mapped[int] = mapped_column(BigInteger, nullable=False, default=2000)
     max_loss_per_round: Mapped[int | None] = mapped_column(BigInteger, nullable=True, default=None)
     betting_timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=20)
+    room_type: Mapped[str] = mapped_column(String(20), nullable=False, default="normal")
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
     password_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)

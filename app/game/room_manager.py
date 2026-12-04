@@ -163,11 +163,6 @@ class RoomManager:
             await target_table._send_error(user_id, "INVALID_ACTION", "不支持的换座操作")
             return False
 
-        user = await target_table._load_user(user_id)
-        if user is None:
-            await target_table._send_error(user_id, "USER_NOT_FOUND", "用户不存在")
-            return False
-
         err: tuple[str, str] | None = None
         err_extra: dict[str, Any] | None = None
         old_table_ref: TableEngine | None = None
@@ -182,17 +177,21 @@ class RoomManager:
             if old_table is None:
                 # No longer seated in any other room; fall back to normal sit under target lock
                 async with target_table.lock:
-                    err = (
-                        target_table._validate_sit_dealer_locked(user)
-                        if target_action == "sit_dealer"
-                        else target_table._validate_sit_player_locked(user, target_seat_no)
-                    )
-                    if err is None:
-                        new_batch = (
-                            target_table._commit_sit_dealer_locked(user)
+                    user = await target_table._load_user(user_id)
+                    if user is None:
+                        err = ("USER_NOT_FOUND", "用户不存在")
+                    else:
+                        err = (
+                            target_table._validate_sit_dealer_locked(user)
                             if target_action == "sit_dealer"
-                            else await target_table._commit_sit_player_locked(user, target_seat_no)
+                            else target_table._validate_sit_player_locked(user, target_seat_no)
                         )
+                        if err is None:
+                            new_batch = (
+                                target_table._commit_sit_dealer_locked(user)
+                                if target_action == "sit_dealer"
+                                else await target_table._commit_sit_player_locked(user, target_seat_no)
+                            )
             else:
                 first_tbl, second_tbl = (
                     (old_table, target_table)
@@ -216,24 +215,28 @@ class RoomManager:
                                 "target_seat_no": target_seat_no if target_action == "sit_player" else None,
                             }
                         else:
-                            err = (
-                                target_table._validate_sit_dealer_locked(user)
-                                if target_action == "sit_dealer"
-                                else target_table._validate_sit_player_locked(user, target_seat_no)
-                            )
-                            if err is None:
-                                if still_in_old:
-                                    old_table.last_active_ts = time.time()
-                                    _, old_batch, old_extra = await old_table._apply_leave_locked(
-                                        user_id,
-                                        timeout_evict=False,
-                                    )
-                                    old_table_ref = old_table
-                                new_batch = (
-                                    target_table._commit_sit_dealer_locked(user)
+                            user = await target_table._load_user(user_id)
+                            if user is None:
+                                err = ("USER_NOT_FOUND", "用户不存在")
+                            else:
+                                err = (
+                                    target_table._validate_sit_dealer_locked(user)
                                     if target_action == "sit_dealer"
-                                    else await target_table._commit_sit_player_locked(user, target_seat_no)
+                                    else target_table._validate_sit_player_locked(user, target_seat_no)
                                 )
+                                if err is None:
+                                    if still_in_old:
+                                        old_table.last_active_ts = time.time()
+                                        _, old_batch, old_extra = await old_table._apply_leave_locked(
+                                            user_id,
+                                            timeout_evict=False,
+                                        )
+                                        old_table_ref = old_table
+                                    new_batch = (
+                                        target_table._commit_sit_dealer_locked(user)
+                                        if target_action == "sit_dealer"
+                                        else await target_table._commit_sit_player_locked(user, target_seat_no)
+                                    )
 
         if err is not None:
             await target_table._send_error(user_id, err[0], err[1], extra=err_extra)
@@ -249,11 +252,16 @@ class RoomManager:
     def get_table(self, room_id: int) -> TableEngine | None:
         return self._tables.get(room_id)
 
-    def get_admin_snapshot(self, room_id: int) -> dict[str, Any] | None:
+    def get_admin_snapshot(
+        self,
+        room_id: int,
+        *,
+        expose_live_cards: bool | None = None,
+    ) -> dict[str, Any] | None:
         table = self._tables.get(room_id)
         if table is None:
             return None
-        return table.get_admin_snapshot()
+        return table.get_admin_snapshot(expose_live_cards=expose_live_cards)
 
     async def sync_room_config(
         self,
@@ -362,6 +370,7 @@ class RoomManager:
         """
         Remove a banned user from any WAITING seat immediately or mark leave_after_round=True
         if actively participating in an in-progress round, then sever all their WebSockets.
+        Follows _seat_lock -> table.lock lock order to avoid racing with concurrent sit/transfer.
         """
         table_result: dict[str, Any] = {
             "was_seated": False,
@@ -370,12 +379,23 @@ class RoomManager:
             "seat_no": None,
             "action": "none",
         }
-        for tbl in list(self._tables.values()):
-            if tbl.has_user(user_id):
-                res = await tbl.admin_handle_user_banned(user_id)
-                if res["was_seated"]:
-                    table_result = res
+        batch: dict[int, dict[str, Any]] = {}
+        table_ref: TableEngine | None = None
+
+        async with self._seat_lock:
+            seated_table: TableEngine | None = None
+            for tbl in list(self._tables.values()):
+                if tbl.has_user(user_id):
+                    seated_table = tbl
                     break
+
+            if seated_table is not None:
+                async with seated_table.lock:
+                    batch, table_result = await seated_table._admin_handle_user_banned_locked(user_id)
+                    table_ref = seated_table
+
+        if table_ref is not None and batch:
+            await table_ref._send_prepared_broadcast(batch)
 
         disconnected = await self.broadcaster.disconnect_user_everywhere(
             user_id,

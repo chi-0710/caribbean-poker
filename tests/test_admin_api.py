@@ -320,18 +320,19 @@ async def test_users_chips_rooms_tables_rounds_and_logs_e2e(admin_env) -> None:
         assert ov_body["playing_tables_count"] == 1
         assert ov_body["total_users"] == 2
 
-        # Live table snapshot reveals full dealer and player cards for admin inspection
+        # Live table snapshot masks unsettled ACTION hole cards by default (anti-cheat)
         snap_res = await a_client.get(f"/api/admin/tables/{room_id}", headers=a_headers)
         assert snap_res.status_code == 200
         snap = snap_res.json()
         assert snap["phase"] == "ACTION"
+        assert snap["live_cards_masked"] is True
         assert len(snap["dealer"]["cards"]) == 5
-        assert all(c is not None for c in snap["dealer"]["cards"])
-        assert snap["dealer"]["hand_rank"]
-        assert isinstance(snap["dealer"]["qualified"], bool)
-        assert len(snap["players"][0]["cards"]) == 5
-        assert all(c is not None for c in snap["players"][0]["cards"])
-        assert snap["players"][0]["hand_rank"]
+        assert snap["dealer"]["cards"][0] is not None
+        assert snap["dealer"]["cards"][1:] == [None, None, None, None]
+        assert snap["dealer"]["hand_rank"] is None
+        assert snap["dealer"]["qualified"] is None
+        assert snap["players"][0]["cards"] == [None, None, None, None, None]
+        assert snap["players"][0]["hand_rank"] is None
 
         # Mid-round conflicts return 409
         assert (

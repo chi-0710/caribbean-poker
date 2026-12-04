@@ -1,9 +1,10 @@
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import desc, func, or_, select, update
+from sqlalchemy import and_, desc, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -71,6 +72,27 @@ from app.services.ledger_service import (
 logger = logging.getLogger(__name__)
 
 _SENSITIVE_AUDIT_KEYS = ("password", "secret", "token")
+_TABLE_INSPECT_AUDIT_COOLDOWN_SECONDS = 60.0
+_table_inspect_audit_ts: dict[tuple[int, int], float] = {}
+
+
+def reset_table_inspect_audit_cache() -> None:
+    _table_inspect_audit_ts.clear()
+
+
+def _should_audit_table_inspect(admin_id: int, room_id: int) -> bool:
+    now = time.monotonic()
+    key = (admin_id, room_id)
+    last_ts = _table_inspect_audit_ts.get(key)
+    if last_ts is not None and (now - last_ts) < _TABLE_INSPECT_AUDIT_COOLDOWN_SECONDS:
+        return False
+    if len(_table_inspect_audit_ts) > 2000:
+        cutoff = now - _TABLE_INSPECT_AUDIT_COOLDOWN_SECONDS
+        stale = [k for k, ts in _table_inspect_audit_ts.items() if ts < cutoff]
+        for k in stale:
+            _table_inspect_audit_ts.pop(k, None)
+    _table_inspect_audit_ts[key] = now
+    return True
 
 
 def _sanitize_audit_detail(detail: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -90,6 +112,13 @@ def _sanitize_audit_detail(detail: dict[str, Any] | None) -> dict[str, Any] | No
 
 def _human_user_filter():
     return ~func.lower(User.username).startswith("bot_")
+
+
+def _formal_user_filter():
+    return and_(
+        ~func.lower(User.username).startswith("bot_"),
+        ~func.lower(User.username).startswith("guest_"),
+    )
 
 
 def _today_utc_start() -> datetime:
@@ -117,7 +146,9 @@ async def ensure_bootstrap_admin(db: AsyncSession) -> AdminUser | None:
     if not username:
         return None
 
-    existing = await db.scalar(select(AdminUser).where(AdminUser.username == username))
+    existing = await db.scalar(
+        select(AdminUser).where(AdminUser.username == username).with_for_update()
+    )
     if existing is not None and not settings.ADMIN_BOOTSTRAP_FORCE_RESET:
         return existing
 
@@ -364,23 +395,23 @@ async def change_admin_password(
 
 async def get_dashboard_overview(db: AsyncSession) -> DashboardOverview:
     today_start = _today_utc_start()
-    human_filter = _human_user_filter()
+    formal_filter = _formal_user_filter()
 
-    total_users = int(await db.scalar(select(func.count(User.id)).where(human_filter)) or 0)
+    total_users = int(await db.scalar(select(func.count(User.id)).where(formal_filter)) or 0)
     banned_users = int(
         await db.scalar(
-            select(func.count(User.id)).where(human_filter, User.is_banned.is_(True))
+            select(func.count(User.id)).where(formal_filter, User.is_banned.is_(True))
         )
         or 0
     )
     today_new_users = int(
         await db.scalar(
-            select(func.count(User.id)).where(human_filter, User.created_at >= today_start)
+            select(func.count(User.id)).where(formal_filter, User.created_at >= today_start)
         )
         or 0
     )
     total_chips = int(
-        await db.scalar(select(func.coalesce(func.sum(User.chips), 0)).where(human_filter))
+        await db.scalar(select(func.coalesce(func.sum(User.chips), 0)).where(formal_filter))
         or 0
     )
 
@@ -834,6 +865,7 @@ def _build_room_item(
         dealer_min_chips=room.dealer_min_chips,
         max_loss_per_round=room.max_loss_per_round,
         betting_timeout_seconds=room.betting_timeout_seconds,
+        room_type=room.room_type,
         status=room.status,
         is_private=room.password_hash is not None,
         created_by=room.created_by,
@@ -1217,6 +1249,7 @@ def _build_idle_table_snapshot(room: Room) -> AdminTableSnapshot:
         dealer_min_chips=room.dealer_min_chips,
         max_loss_per_round=room.max_loss_per_round,
         betting_timeout_seconds=room.betting_timeout_seconds,
+        live_cards_masked=not settings.ADMIN_EXPOSE_LIVE_CARDS,
         online_connections=int(ws_room.get("connections", 0)),
         online_user_ids=list(ws_room.get("user_ids", [])),
         dealer=None,
@@ -1225,41 +1258,114 @@ def _build_idle_table_snapshot(room: Room) -> AdminTableSnapshot:
     )
 
 
-async def list_live_tables(db: AsyncSession) -> list[AdminTableSnapshot]:
+async def list_live_tables(
+    db: AsyncSession,
+    *,
+    admin: AdminUser | None = None,
+    ip_address: str = "unknown",
+) -> list[AdminTableSnapshot]:
     rooms = (
         await db.scalars(
             select(Room).where(Room.status == "active").order_by(Room.id.asc())
         )
     ).all()
     snapshots: list[AdminTableSnapshot] = []
+    exposed_action_rooms: list[dict[str, Any]] = []
     for room in rooms:
         snap_dict = room_manager.get_admin_snapshot(room.id)
         if snap_dict is not None:
-            snapshots.append(
-                AdminTableSnapshot(
-                    **snap_dict,
-                    status=room.status,
-                    is_private=room.password_hash is not None,
-                )
+            snap = AdminTableSnapshot(
+                **snap_dict,
+                status=room.status,
+                is_private=room.password_hash is not None,
             )
+            if not snap.live_cards_masked and snap.phase == "ACTION":
+                exposed_action_rooms.append(
+                    {
+                        "room_id": snap.room_id,
+                        "round_id": snap.current_round_id,
+                        "round_seq": snap.round_seq,
+                    }
+                )
+            snapshots.append(snap)
         else:
             snapshots.append(_build_idle_table_snapshot(room))
+
+    if admin is not None and exposed_action_rooms:
+        await record_audit_log(
+            db,
+            admin=admin,
+            action="TABLE_VIEW_LIVE_CARDS",
+            target_type="table",
+            target_id="all",
+            detail={
+                "exposed_rooms": exposed_action_rooms,
+                "live_cards_exposed": True,
+            },
+            ip_address=ip_address,
+            commit=True,
+        )
     return snapshots
 
 
-async def get_live_table(db: AsyncSession, room_id: int) -> AdminTableSnapshot:
+async def get_live_table(
+    db: AsyncSession,
+    room_id: int,
+    *,
+    admin: AdminUser | None = None,
+    ip_address: str = "unknown",
+) -> AdminTableSnapshot:
     room = await db.get(Room, room_id)
     if room is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="房间不存在")
 
     snap_dict = room_manager.get_admin_snapshot(room_id)
     if snap_dict is not None:
-        return AdminTableSnapshot(
+        snapshot = AdminTableSnapshot(
             **snap_dict,
             status=room.status,
             is_private=room.password_hash is not None,
         )
-    return _build_idle_table_snapshot(room)
+    else:
+        snapshot = _build_idle_table_snapshot(room)
+
+    if admin is not None:
+        if not snapshot.live_cards_masked and snapshot.phase == "ACTION":
+            # Always audit every unmasked live hole-card inspection without throttling
+            await record_audit_log(
+                db,
+                admin=admin,
+                action="TABLE_VIEW_LIVE_CARDS",
+                target_type="table",
+                target_id=room_id,
+                detail={
+                    "room_name": room.name,
+                    "phase": snapshot.phase,
+                    "round_id": snapshot.current_round_id,
+                    "round_seq": snapshot.round_seq,
+                    "live_cards_exposed": True,
+                },
+                ip_address=ip_address,
+                commit=True,
+            )
+        elif _should_audit_table_inspect(admin.id, room_id):
+            await record_audit_log(
+                db,
+                admin=admin,
+                action="TABLE_INSPECT",
+                target_type="table",
+                target_id=room_id,
+                detail={
+                    "room_name": room.name,
+                    "phase": snapshot.phase,
+                    "round_id": snapshot.current_round_id,
+                    "live_cards_masked": snapshot.live_cards_masked,
+                },
+                ip_address=ip_address,
+                commit=True,
+            )
+
+    return snapshot
 
 
 async def abort_table_round(

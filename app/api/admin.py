@@ -358,19 +358,30 @@ async def api_admin_reopen_room(
 
 @router.get("/tables", response_model=list[AdminTableSnapshot])
 async def api_admin_list_tables(
-    _current_admin: AdminUser = Depends(get_current_admin),
+    request: Request,
+    current_admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[AdminTableSnapshot]:
-    return await list_live_tables(db)
+    return await list_live_tables(
+        db,
+        admin=current_admin,
+        ip_address=extract_admin_client_ip(request),
+    )
 
 
 @router.get("/tables/{room_id}", response_model=AdminTableSnapshot)
 async def api_admin_get_table(
+    request: Request,
     room_id: int = Path(..., ge=1),
-    _current_admin: AdminUser = Depends(get_current_admin),
+    current_admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> AdminTableSnapshot:
-    return await get_live_table(db, room_id)
+    return await get_live_table(
+        db,
+        room_id,
+        admin=current_admin,
+        ip_address=extract_admin_client_ip(request),
+    )
 
 
 @router.post("/tables/{room_id}/abort-round", response_model=AdminAbortRoundResponse)

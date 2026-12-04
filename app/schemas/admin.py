@@ -273,6 +273,7 @@ class AdminRoomItem(BaseModel):
     dealer_min_chips: int
     max_loss_per_round: int | None = None
     betting_timeout_seconds: int = 20
+    room_type: str = "normal"
     status: str
     is_private: bool = False
     created_by: int | None = None
@@ -460,6 +461,7 @@ class AdminTableSnapshot(BaseModel):
     dealer_min_chips: int
     max_loss_per_round: int | None = None
     betting_timeout_seconds: int = 20
+    live_cards_masked: bool = True
     online_connections: int = 0
     online_user_ids: list[int] = Field(default_factory=list)
     dealer: AdminTableDealerSeat | None = None

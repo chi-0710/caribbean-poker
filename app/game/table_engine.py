@@ -532,18 +532,33 @@ class TableEngine:
             for uid in user_ids
         }
 
+    def _prepare_round_settled_batch_locked(self) -> dict[int, dict[str, Any]]:
+        user_ids = self.broadcaster.get_room_user_ids(self.room_id)
+        if not user_ids or self.last_settlement is None:
+            return {}
+        return {
+            uid: {
+                "type": "round_settled",
+                "payload": self._serialize_settlement_for_user(uid),
+            }
+            for uid in user_ids
+        }
+
     async def _send_prepared_broadcast(
         self,
         batch: dict[int, dict[str, Any]],
-        extra_all: dict[str, Any] | None = None,
+        extra_all: dict[str, Any] | dict[int, dict[str, Any]] | None = None,
     ) -> None:
-        if not batch and extra_all is None:
+        if not batch and not extra_all:
             return
         async with self._broadcast_lock:
             if batch:
                 await self.broadcaster.send_batch(self.room_id, batch)
-            if extra_all is not None:
-                await self.broadcaster.broadcast_all(self.room_id, extra_all)
+            if extra_all:
+                if "type" in extra_all:
+                    await self.broadcaster.broadcast_all(self.room_id, extra_all)  # type: ignore[arg-type]
+                else:
+                    await self.broadcaster.send_batch(self.room_id, extra_all)  # type: ignore[arg-type]
 
     async def broadcast_state(self) -> None:
         async with self.lock:
@@ -657,7 +672,7 @@ class TableEngine:
 
     async def _on_disconnect_timeout(self, user_id: int) -> None:
         batch: dict[int, dict[str, Any]] | None = None
-        extra_all: dict[str, Any] | None = None
+        extra_all: dict[str, Any] | dict[int, dict[str, Any]] | None = None
         async with self.lock:
             self._disconnect_timers.pop(user_id, None)
             if self.broadcaster.is_user_connected(self.room_id, user_id):
@@ -896,7 +911,7 @@ class TableEngine:
             return
 
         batch: dict[int, dict[str, Any]] | None = None
-        extra_all: dict[str, Any] | None = None
+        extra_all: dict[str, Any] | dict[int, dict[str, Any]] | None = None
         async with self.lock:
             if (
                 self.phase != "ACTION"
@@ -1002,6 +1017,8 @@ class TableEngine:
         role, _ = self._find_user_role(user.id)
         if self.closed:
             return ("ROOM_CLOSED", "房间已关闭")
+        if user.is_banned:
+            return ("USER_BANNED", "账号已被封禁，无法入座")
         if role == "dealer":
             return ("ALREADY_DEALER", "你已经是当前庄家")
         if role == "player" and self.phase != "WAITING":
@@ -1061,6 +1078,8 @@ class TableEngine:
         role, _ = self._find_user_role(user.id)
         if self.closed:
             return ("ROOM_CLOSED", "房间已关闭")
+        if user.is_banned:
+            return ("USER_BANNED", "账号已被封禁，无法入座")
         if role is not None:
             return ("ALREADY_SEATED", "你已在牌桌其他座位，请先离座")
         existing = self.players[seat_no]
@@ -1122,11 +1141,6 @@ class TableEngine:
         return self._prepare_state_batch_locked()
 
     async def handle_sit_dealer(self, user_id: int) -> None:
-        user = await self._load_user(user_id)
-        if user is None:
-            await self._send_error(user_id, "USER_NOT_FOUND", "用户不存在")
-            return
-
         err: tuple[str, str] | None = None
         err_extra: dict[str, Any] | None = None
         batch: dict[int, dict[str, Any]] = {}
@@ -1148,9 +1162,13 @@ class TableEngine:
                 )
                 err = ("ALREADY_SEATED_OTHER_ROOM", msg)
             else:
-                err = self._validate_sit_dealer_locked(user)
-                if err is None:
-                    batch = self._commit_sit_dealer_locked(user)
+                user = await self._load_user(user_id)
+                if user is None:
+                    err = ("USER_NOT_FOUND", "用户不存在")
+                else:
+                    err = self._validate_sit_dealer_locked(user)
+                    if err is None:
+                        batch = self._commit_sit_dealer_locked(user)
 
         if err is not None:
             await self._send_error(user_id, err[0], err[1], extra=err_extra)
@@ -1160,10 +1178,6 @@ class TableEngine:
     async def handle_sit_player(self, user_id: int, seat_no: int) -> None:
         if seat_no < 1 or seat_no > MAX_PLAYER_SEATS:
             await self._send_error(user_id, "INVALID_SEAT", "座位号必须在 1 到 6 之间")
-            return
-        user = await self._load_user(user_id)
-        if user is None:
-            await self._send_error(user_id, "USER_NOT_FOUND", "用户不存在")
             return
 
         err: tuple[str, str] | None = None
@@ -1185,9 +1199,13 @@ class TableEngine:
                 )
                 err = ("ALREADY_SEATED_OTHER_ROOM", msg)
             else:
-                err = self._validate_sit_player_locked(user, seat_no)
-                if err is None:
-                    batch = await self._commit_sit_player_locked(user, seat_no)
+                user = await self._load_user(user_id)
+                if user is None:
+                    err = ("USER_NOT_FOUND", "用户不存在")
+                else:
+                    err = self._validate_sit_player_locked(user, seat_no)
+                    if err is None:
+                        batch = await self._commit_sit_player_locked(user, seat_no)
 
         if err is not None:
             await self._send_error(user_id, err[0], err[1], extra=err_extra)
@@ -1365,7 +1383,7 @@ class TableEngine:
 
         err: tuple[str, str] | None = None
         batch: dict[int, dict[str, Any]] | None = None
-        extra_all: dict[str, Any] | None = None
+        extra_all: dict[str, Any] | dict[int, dict[str, Any]] | None = None
         async with self.lock:
             self.last_active_ts = time.time()
             player = self.players[seat_no]
@@ -1772,7 +1790,11 @@ class TableEngine:
         self,
         player: PlayerSeatState,
         action: str,
-    ) -> tuple[tuple[str, str] | None, dict[int, dict[str, Any]], dict[str, Any] | None]:
+    ) -> tuple[
+        tuple[str, str] | None,
+        dict[int, dict[str, Any]],
+        dict[str, Any] | dict[int, dict[str, Any]] | None,
+    ]:
         if action == "fold":
             player.action = "fold"
             player.bet = 0
@@ -1807,7 +1829,7 @@ class TableEngine:
 
         err: tuple[str, str] | None = None
         batch: dict[int, dict[str, Any]] = {}
-        extra_all: dict[str, Any] | None = None
+        extra_all: dict[str, Any] | dict[int, dict[str, Any]] | None = None
         async with self.lock:
             self.last_active_ts = time.time()
             if self.phase != "ACTION":
@@ -1832,7 +1854,7 @@ class TableEngine:
 
     async def _check_action_complete_locked(
         self,
-    ) -> tuple[dict[int, dict[str, Any]], dict[str, Any] | None]:
+    ) -> tuple[dict[int, dict[str, Any]], dict[str, Any] | dict[int, dict[str, Any]] | None]:
         active = [p for p in self.players.values() if p is not None and p.in_round]
         if all(p.action is not None for p in active):
             return await self._settle_and_enter_showdown_locked()
@@ -1840,7 +1862,7 @@ class TableEngine:
 
     async def _on_action_timeout(self) -> None:
         batch: dict[int, dict[str, Any]] | None = None
-        extra_all: dict[str, Any] | None = None
+        extra_all: dict[str, Any] | dict[int, dict[str, Any]] | None = None
         async with self.lock:
             if self.phase != "ACTION":
                 return
@@ -1875,7 +1897,7 @@ class TableEngine:
 
     async def _settle_and_enter_showdown_locked(
         self,
-    ) -> tuple[dict[int, dict[str, Any]], dict[str, Any] | None]:
+    ) -> tuple[dict[int, dict[str, Any]], dict[str, Any] | dict[int, dict[str, Any]] | None]:
         if self.dealer is None:
             raise RuntimeError("Dealer must be seated before settling round")
         self._cancel_timer()
@@ -1968,8 +1990,8 @@ class TableEngine:
         self._schedule_timer(showdown_duration, self._on_showdown_timeout)
         self._schedule_bot_showdown_reactions_locked(settlement)
         batch = self._prepare_state_batch_locked()
-        extra_all = {"type": "round_settled", "payload": self.last_settlement}
-        return batch, extra_all
+        extra_batch = self._prepare_round_settled_batch_locked()
+        return batch, extra_batch
 
     async def _on_showdown_timeout(self) -> None:
         batch: dict[int, dict[str, Any]] | None = None
@@ -1981,7 +2003,11 @@ class TableEngine:
         if batch is not None:
             await self._send_prepared_broadcast(batch)
 
-    async def _reset_after_showdown_locked(self) -> dict[int, dict[str, Any]]:
+    async def _reset_after_showdown_locked(
+        self,
+        *,
+        schedule_auto_start: bool = True,
+    ) -> dict[int, dict[str, Any]]:
         self._cancel_timer()
         self._cancel_bot_tasks()
         self.current_round_id = None
@@ -2027,7 +2053,8 @@ class TableEngine:
             notices.extend(self._unready_ineligible_seats_locked())
         self.notice = "；".join(notices) if notices else "准备下一局"
         self._sync_all_afk_ready_timers_locked()
-        self._maybe_schedule_auto_start(preserve_notice=bool(notices))
+        if schedule_auto_start:
+            self._maybe_schedule_auto_start(preserve_notice=bool(notices))
         return self._prepare_state_batch_locked()
 
     def _format_settlement(self, round_id: int, s: RoundSettlement) -> dict[str, Any]:
@@ -2067,6 +2094,27 @@ class TableEngine:
                 }
                 for p in s.players
             ],
+        }
+
+    def _serialize_settlement_for_user(self, viewer_user_id: int) -> dict[str, Any] | None:
+        """Mask folded opponents' mucked hole cards & hand rank while preserving viewer's own cards."""
+        if self.last_settlement is None:
+            return None
+        masked_players: list[dict[str, Any]] = []
+        for p in self.last_settlement.get("players", []):
+            if p.get("action") == "call" or p.get("user_id") == viewer_user_id:
+                masked_players.append(dict(p))
+            else:
+                masked_players.append(
+                    {
+                        **p,
+                        "cards": [],
+                        "hand_rank_zh": "已盖牌",
+                    }
+                )
+        return {
+            **self.last_settlement,
+            "players": masked_players,
         }
 
     def serialize_for_user(self, viewer_user_id: int) -> dict[str, Any]:
@@ -2162,24 +2210,40 @@ class TableEngine:
             ),
             "dealer": dealer_data,
             "players": players_data,
-            "last_settlement": self.last_settlement,
+            "last_settlement": self._serialize_settlement_for_user(viewer_user_id),
         }
 
-    def get_admin_snapshot(self) -> dict[str, Any]:
+    def get_admin_snapshot(
+        self,
+        *,
+        expose_live_cards: bool | None = None,
+    ) -> dict[str, Any]:
         """
-        Serialize full live table state for the admin console, including all dealt
-        dealer and player cards plus live hand evaluations during ACTION and SHOWDOWN.
+        Serialize live table state for the admin console.
+        Anti-cheat default (`ADMIN_EXPOSE_LIVE_CARDS=False`): masks face-down hole cards
+        and live hand evaluations during unsettled ACTION phase (dealer shows 1 up-card + 4 None,
+        players show 5 None). Full cards are revealed after SHOWDOWN or when explicitly opted in.
         """
+        allow_expose = (
+            settings.ADMIN_EXPOSE_LIVE_CARDS
+            if expose_live_cards is None
+            else bool(expose_live_cards)
+        )
+        can_reveal_all = self.phase == "SHOWDOWN" or allow_expose
+
         dealer_data: dict[str, Any] | None = None
         if self.dealer is not None:
             visible_dealer_cards: list[str | None] = []
             dealer_hand_rank: str | None = None
             dealer_qualified: bool | None = None
             if len(self.dealer.cards) == 5:
-                visible_dealer_cards = list(self.dealer.cards)
-                dealer_eval = evaluate_hand(self.dealer.cards)
-                dealer_hand_rank = dealer_eval.label_zh
-                dealer_qualified = is_dealer_qualified(dealer_eval)
+                if can_reveal_all:
+                    visible_dealer_cards = list(self.dealer.cards)
+                    dealer_eval = evaluate_hand(self.dealer.cards)
+                    dealer_hand_rank = dealer_eval.label_zh
+                    dealer_qualified = is_dealer_qualified(dealer_eval)
+                elif self.phase == "ACTION":
+                    visible_dealer_cards = [self.dealer.cards[0], None, None, None, None]
 
             dealer_data = {
                 "seat_no": 0,
@@ -2208,8 +2272,11 @@ class TableEngine:
             visible_cards: list[str | None] = []
             player_hand_rank: str | None = None
             if len(p.cards) == 5:
-                visible_cards = list(p.cards)
-                player_hand_rank = evaluate_hand(p.cards).label_zh
+                if can_reveal_all:
+                    visible_cards = list(p.cards)
+                    player_hand_rank = evaluate_hand(p.cards).label_zh
+                elif self.phase == "ACTION":
+                    visible_cards = [None, None, None, None, None]
 
             players_data.append(
                 {
@@ -2251,6 +2318,7 @@ class TableEngine:
             "dealer_min_chips": self.dealer_min_chips,
             "max_loss_per_round": self.max_loss_per_round,
             "betting_timeout_seconds": int(self.betting_timeout),
+            "live_cards_masked": not allow_expose,
             "online_connections": self.broadcaster.get_room_connection_count(self.room_id),
             "online_user_ids": sorted(self.broadcaster.get_room_user_ids(self.room_id)),
             "dealer": dealer_data,
@@ -2453,77 +2521,80 @@ class TableEngine:
             await self._send_prepared_broadcast(batch)
         return info
 
-    async def admin_handle_user_banned(self, user_id: int) -> dict[str, Any]:
+    async def _admin_handle_user_banned_locked(
+        self,
+        user_id: int,
+    ) -> tuple[dict[int, dict[str, Any]], dict[str, Any]]:
         batch: dict[int, dict[str, Any]] = {}
         action_taken = "none"
-        role: str | None = None
-        seat_no: int | None = None
+        role, seat_no = self._find_user_role(user_id)
+        if role is None:
+            return batch, {
+                "was_seated": False,
+                "room_id": self.room_id,
+                "role": None,
+                "seat_no": None,
+                "action": "none",
+            }
 
-        async with self.lock:
-            role, seat_no = self._find_user_role(user_id)
-            if role is None:
-                return {
-                    "was_seated": False,
-                    "room_id": self.room_id,
-                    "role": None,
-                    "seat_no": None,
-                    "action": "none",
-                }
+        self.last_active_ts = time.time()
+        self._cancel_disconnect_timer(user_id)
+        self._cancel_afk_ready_timer(user_id)
 
-            self.last_active_ts = time.time()
-            self._cancel_disconnect_timer(user_id)
-            self._cancel_afk_ready_timer(user_id)
-
-            if role == "dealer" and self.dealer is not None:
+        if role == "dealer" and self.dealer is not None:
+            if self.phase == "WAITING":
+                name = self.dealer.nickname
+                self.dealer = None
+                self._cancel_timer()
+                self.notice = f"庄家 {name} 已被管理员封禁并移出座位"
+                if not self._has_human_seated_locked() and self._clear_bots_locked():
+                    self.notice = "真人玩家已全部离开，人机已自动退场"
+                action_taken = "removed_immediately"
+            else:
+                self.dealer.leave_after_round = True
+                self.notice = f"庄家 {self.dealer.nickname} 已被封禁，将在本局结算后自动下庄"
+                action_taken = "leave_after_round"
+            batch = self._prepare_state_batch_locked()
+        elif role == "player" and seat_no is not None and self.players[seat_no] is not None:
+            player = self.players[seat_no]
+            assert player is not None
+            if self.phase == "WAITING" or not player.in_round or (
+                self.phase == "BETTING" and player.ante == 0
+            ):
+                name = player.nickname
+                self.players[seat_no] = None
+                self.notice = f"{name} 已被管理员封禁并移出 {seat_no} 号位"
                 if self.phase == "WAITING":
-                    name = self.dealer.nickname
-                    self.dealer = None
-                    self._cancel_timer()
-                    self.notice = f"庄家 {name} 已被管理员封禁并移出座位"
                     if not self._has_human_seated_locked() and self._clear_bots_locked():
                         self.notice = "真人玩家已全部离开，人机已自动退场"
-                    action_taken = "removed_immediately"
-                else:
-                    self.dealer.leave_after_round = True
-                    self.notice = f"庄家 {self.dealer.nickname} 已被封禁，将在本局结算后自动下庄"
-                    action_taken = "leave_after_round"
-                batch = self._prepare_state_batch_locked()
-            elif role == "player" and seat_no is not None and self.players[seat_no] is not None:
-                player = self.players[seat_no]
-                assert player is not None
-                if self.phase == "WAITING" or not player.in_round or (
-                    self.phase == "BETTING" and player.ante == 0
-                ):
-                    name = player.nickname
-                    self.players[seat_no] = None
-                    self.notice = f"{name} 已被管理员封禁并移出 {seat_no} 号位"
-                    if self.phase == "WAITING":
-                        if not self._has_human_seated_locked() and self._clear_bots_locked():
-                            self.notice = "真人玩家已全部离开，人机已自动退场"
-                        else:
-                            self._maybe_schedule_auto_start()
-                        batch = self._prepare_state_batch_locked()
-                    elif self.phase == "BETTING":
-                        batch = await self._check_betting_complete_locked()
                     else:
-                        batch = self._prepare_state_batch_locked()
-                    action_taken = "removed_immediately"
-                else:
-                    player.leave_after_round = True
-                    self.notice = f"{player.nickname} 已被封禁，将在本局结束后离座"
+                        self._maybe_schedule_auto_start()
                     batch = self._prepare_state_batch_locked()
-                    action_taken = "leave_after_round"
+                elif self.phase == "BETTING":
+                    batch = await self._check_betting_complete_locked()
+                else:
+                    batch = self._prepare_state_batch_locked()
+                action_taken = "removed_immediately"
+            else:
+                player.leave_after_round = True
+                self.notice = f"{player.nickname} 已被封禁，将在本局结束后离座"
+                batch = self._prepare_state_batch_locked()
+                action_taken = "leave_after_round"
 
-        if batch:
-            await self._send_prepared_broadcast(batch)
-
-        return {
+        return batch, {
             "was_seated": True,
             "room_id": self.room_id,
             "role": role,
             "seat_no": seat_no,
             "action": action_taken,
         }
+
+    async def admin_handle_user_banned(self, user_id: int) -> dict[str, Any]:
+        async with self.lock:
+            batch, result = await self._admin_handle_user_banned_locked(user_id)
+        if batch:
+            await self._send_prepared_broadcast(batch)
+        return result
 
     async def admin_abort_round(self, reason: str = "管理员中止本局") -> dict[str, Any]:
         cleaned_reason = reason.strip() or "管理员中止本局"
@@ -2563,8 +2634,17 @@ class TableEngine:
                 if p is not None and p.user_id in refunded_balances:
                     p.chips = refunded_balances[p.user_id]
 
-            await self._reset_after_showdown_locked()
-            self.notice = f"管理员已中止本局并退还下注：{cleaned_reason}"
+            await self._reset_after_showdown_locked(schedule_auto_start=False)
+            # Keep table paused in WAITING after admin intervention until humans re-ready/start
+            if self.dealer is not None and not self.dealer.is_bot:
+                self.dealer.is_ready = False
+                self._cancel_afk_ready_timer(self.dealer.user_id)
+            for p in self.players.values():
+                if p is not None and not p.is_bot:
+                    p.is_ready = False
+                    self._cancel_afk_ready_timer(p.user_id)
+            self._cancel_timer()
+            self.notice = f"管理员已中止本局并退还下注：{cleaned_reason}（请重新准备后开始下一局）"
             batch = self._prepare_state_batch_locked()
             extra_all = {
                 "type": "error",

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { fetchCaptchaApi } from '../api/client'
 import CaptchaField from '../components/CaptchaField.vue'
@@ -118,6 +118,13 @@ function switchMode(m: 'login' | 'register') {
   errorMsg.value = ''
   isRateLimited.value = false
 }
+
+onMounted(() => {
+  const notice = auth.consumeSessionNotice()
+  if (notice) {
+    setError(notice)
+  }
+})
 
 async function handleSubmit() {
   errorMsg.value = ''

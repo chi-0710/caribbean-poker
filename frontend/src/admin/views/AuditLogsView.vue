@@ -43,6 +43,8 @@ const commonActions = [
   'room_update',
   'room_force_close',
   'room_reopen',
+  'table_inspect',
+  'table_view_live_cards',
   'table_abort_round',
   'table_kick_user',
 ]
