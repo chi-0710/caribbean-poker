@@ -585,16 +585,22 @@ class TableEngine:
             self._cancel_disconnect_timer(user_id)
             role, seat_no = self._find_user_role(user_id)
             if role == "dealer" and self.dealer is not None:
+                was_offline = not self.dealer.online
                 if not self.dealer.is_bot:
                     self.dealer.online = True
                     self.dealer.ws_bound = True
+                    if was_offline and self.phase == "WAITING" and "已断线" in self.notice:
+                        self.notice = f"庄家 {self.dealer.nickname} 已重连回到牌桌"
                 batch = self._prepare_state_batch_locked()
             elif role == "player" and seat_no is not None and self.players[seat_no] is not None:
                 player = self.players[seat_no]
                 assert player is not None
+                was_offline = not player.online
                 if not player.is_bot:
                     player.online = True
                     player.ws_bound = True
+                    if was_offline and self.phase == "WAITING" and "已断线" in self.notice:
+                        self.notice = f"{player.nickname} 已重连回到牌桌，请点击准备"
                 batch = self._prepare_state_batch_locked()
         if batch is not None:
             await self._send_prepared_broadcast(batch)

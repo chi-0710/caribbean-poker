@@ -25,6 +25,27 @@ const MAX_SESSION_ROUNDS = 30
 const AUTO_SORT_STORAGE_KEY = 'caribbean_poker_auto_sort'
 const SHOWDOWN_PACE_STORAGE_KEY = 'caribbean_poker_showdown_pace'
 const DEALER_POV_STORAGE_KEY = 'caribbean_poker_dealer_pov'
+const ROOM_SESSION_STORAGE_PREFIX = 'caribbean_poker_room_session:'
+
+interface PersistedRoomSession {
+  eventLogs: TableEventLog[]
+  sessionRounds: SessionRoundRecord[]
+  lastSettlementSnapshot: RoundSettlementInfo | null
+  lastSettlementRoundSeq: number | null
+  lastLoggedRoundId: number | null
+  seatNicknames: Record<number, string>
+  dealerNicknameSnapshot: string
+  savedAt: number
+}
+
+function isAllPlayersFolded(settled: RoundSettlementInfo): boolean {
+  return (
+    settled.players.length > 0 &&
+    settled.players.every(
+      (p) => p.action === 'fold' || p.action === 'timeout_fold' || p.result_code === 'fold'
+    )
+  )
+}
 
 function nowTimeLabel() {
   const d = new Date()
@@ -147,6 +168,7 @@ export const useTableStore = defineStore('table', () => {
   const eventLogs = ref<TableEventLog[]>([])
   const sessionRounds = ref<SessionRoundRecord[]>([])
   const lastSettlementSnapshot = ref<RoundSettlementInfo | null>(null)
+  const lastSettlementRoundSeq = ref<number | null>(null)
   const seatNicknames = ref<Record<number, string>>({})
   const dealerNicknameSnapshot = ref<string>('庄家')
 
@@ -180,6 +202,84 @@ export const useTableStore = defineStore('table', () => {
 
   const authStore = useAuthStore()
 
+  function roomSessionStorageKey(roomId: number): string {
+    return `${ROOM_SESSION_STORAGE_PREFIX}${authStore.user?.id ?? 'anon'}:${roomId}`
+  }
+
+  function persistRoomSession() {
+    if (!currentRoomId || typeof sessionStorage === 'undefined') return
+    try {
+      const payload: PersistedRoomSession = {
+        eventLogs: eventLogs.value.slice(0, MAX_EVENT_LOGS),
+        sessionRounds: sessionRounds.value.slice(-MAX_SESSION_ROUNDS),
+        lastSettlementSnapshot: lastSettlementSnapshot.value,
+        lastSettlementRoundSeq: lastSettlementRoundSeq.value,
+        lastLoggedRoundId,
+        seatNicknames: seatNicknames.value,
+        dealerNicknameSnapshot: dealerNicknameSnapshot.value,
+        savedAt: Date.now(),
+      }
+      sessionStorage.setItem(roomSessionStorageKey(currentRoomId), JSON.stringify(payload))
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function restoreRoomSession(roomId: number) {
+    if (typeof sessionStorage === 'undefined') return
+    try {
+      const raw = sessionStorage.getItem(roomSessionStorageKey(roomId))
+      if (!raw) return
+      const parsed = JSON.parse(raw) as Partial<PersistedRoomSession>
+      // Expire stale cached sessions older than 6 hours
+      if (typeof parsed.savedAt === 'number' && Date.now() - parsed.savedAt > 6 * 3600 * 1000) {
+        sessionStorage.removeItem(roomSessionStorageKey(roomId))
+        return
+      }
+      if (Array.isArray(parsed.eventLogs)) {
+        eventLogs.value = parsed.eventLogs.slice(0, MAX_EVENT_LOGS)
+        eventSeq = eventLogs.value.reduce((maxId, item) => Math.max(maxId, item.id || 0), eventSeq)
+      }
+      if (Array.isArray(parsed.sessionRounds)) {
+        sessionRounds.value = parsed.sessionRounds.slice(-MAX_SESSION_ROUNDS)
+      }
+      if (parsed.lastSettlementSnapshot) {
+        lastSettlementSnapshot.value = parsed.lastSettlementSnapshot
+      }
+      if (typeof parsed.lastSettlementRoundSeq === 'number') {
+        lastSettlementRoundSeq.value = parsed.lastSettlementRoundSeq
+      }
+      if (typeof parsed.lastLoggedRoundId === 'number') {
+        lastLoggedRoundId = parsed.lastLoggedRoundId
+      }
+      if (parsed.seatNicknames && typeof parsed.seatNicknames === 'object') {
+        seatNicknames.value = parsed.seatNicknames
+      }
+      if (typeof parsed.dealerNicknameSnapshot === 'string' && parsed.dealerNicknameSnapshot) {
+        dealerNicknameSnapshot.value = parsed.dealerNicknameSnapshot
+      }
+    } catch {
+      // Ignore corrupt storage
+    }
+  }
+
+  function sanitizeWaitingNotice(raw: RoomStatePayload): string {
+    if (connected.value && raw.phase === 'WAITING' && raw.notice.includes('已断线')) {
+      const myNick = authStore.user?.nickname
+      const myOnline =
+        (raw.my_role === 'dealer' && Boolean(raw.dealer?.online)) ||
+        (raw.my_role === 'player' &&
+          raw.my_seat_no != null &&
+          Boolean(raw.players[raw.my_seat_no - 1]?.online))
+      if (myNick && myOnline && raw.notice.includes(myNick)) {
+        return raw.my_role === 'dealer'
+          ? `庄家 ${myNick} 已重连回到牌桌`
+          : `${myNick} 已重连回到牌桌，请点击准备`
+      }
+    }
+    return raw.notice
+  }
+
   /**
    * Presentation-masked room state: during active SHOWDOWN choreography (before `summary`),
    * progressively unveils dealer cards, seat cards, chip balances, and notice text so nothing
@@ -190,7 +290,8 @@ export const useTableStore = defineStore('table', () => {
     if (!raw) return null
     const pres = showdown.value
     if (raw.phase !== 'SHOWDOWN' || !pres.active || pres.stage === 'summary') {
-      return raw
+      const cleanNotice = sanitizeWaitingNotice(raw)
+      return cleanNotice === raw.notice ? raw : { ...raw, notice: cleanNotice }
     }
 
     const myUid = authStore.user?.id ?? null
@@ -318,10 +419,12 @@ export const useTableStore = defineStore('table', () => {
       highlight,
     }
     eventLogs.value = [entry, ...eventLogs.value].slice(0, MAX_EVENT_LOGS)
+    persistRoomSession()
   }
 
   function clearEventLogs() {
     eventLogs.value = []
+    persistRoomSession()
   }
 
   function captureNicknames(payload: RoomStatePayload) {
@@ -348,7 +451,11 @@ export const useTableStore = defineStore('table', () => {
   function diffRoomEvents(prev: RoomStatePayload | null, next: RoomStatePayload) {
     const seq = next.round_seq
     if (!prev) {
-      pushEvent('system', `已进入房间「${next.room_name}」`, seq, 'info')
+      const text =
+        eventLogs.value.length > 0
+          ? `已重连回到房间「${next.room_name}」`
+          : `已进入房间「${next.room_name}」`
+      pushEvent('system', text, seq, 'info')
       return
     }
 
@@ -417,11 +524,22 @@ export const useTableStore = defineStore('table', () => {
 
   function recordSettlement(settled: RoundSettlementInfo) {
     lastSettlementSnapshot.value = settled
-    if (lastLoggedRoundId === settled.round_id) return
+    const seq = state.value?.round_seq ?? settled.round_id
+    if (state.value?.round_seq) {
+      lastSettlementRoundSeq.value = state.value.round_seq
+    }
+    if (lastLoggedRoundId === settled.round_id) {
+      persistRoomSession()
+      return
+    }
     lastLoggedRoundId = settled.round_id
 
-    const seq = state.value?.round_seq ?? settled.round_id
-    const qualText = settled.dealer_qualified ? '够格' : '不够格（退加注）'
+    const allFolded = isAllPlayersFolded(settled)
+    const qualText = allFolded
+      ? '全员弃牌，庄家直接收池'
+      : settled.dealer_qualified
+        ? '够格'
+        : '不够格（退加注）'
     const dealerName = seatNicknames.value[settled.dealer_user_id] || dealerNicknameSnapshot.value
     pushEvent(
       'settle',
@@ -490,6 +608,7 @@ export const useTableStore = defineStore('table', () => {
         sessionRounds.value = [...sessionRounds.value, rec].slice(-MAX_SESSION_ROUNDS)
       }
     }
+    persistRoomSession()
   }
 
   /* ============================================================
@@ -590,11 +709,14 @@ export const useTableStore = defineStore('table', () => {
             ? '坐庄持平'
             : '坐庄失利'
 
+      const allFolded = isAllPlayersFolded(settled)
       showResultNow({
         kind,
         amount: settled.dealer_net_profit,
-        title,
-        subtitle: `庄家 ${settled.dealer_hand_rank_zh}${settled.dealer_qualified ? '' : '（不够格）'}${capSuffix}`,
+        title: allFolded ? '全员弃牌 · 庄家收池' : title,
+        subtitle: allFolded
+          ? `庄家 ${settled.dealer_hand_rank_zh} · 所有闲家均已弃牌，直接收取底注`
+          : `庄家 ${settled.dealer_hand_rank_zh}${settled.dealer_qualified ? '' : '（不够格）'}${capSuffix}`,
         tier,
         capDetail,
       })
@@ -904,17 +1026,20 @@ export const useTableStore = defineStore('table', () => {
     t += ms(280)
 
     // Act 2: Qualification verdict stamp + dealer card auto-sort
+    const allFoldedInAct2 = isAllPlayersFolded(settled)
     scheduleShowdownStep(runId, t, () => {
       showdown.value = {
         ...showdown.value,
         stage: 'qualify',
         dealerSorted: true,
         qualifyRevealed: true,
-        stageNotice: settled.dealer_qualified
-          ? `庄家亮出【${settled.dealer_hand_rank_zh}】· 够格！开始逐席比牌`
-          : `庄家【${settled.dealer_hand_rank_zh}】不够格 (< A-K) · 底注 1:1 赔付、加注退还`,
+        stageNotice: allFoldedInAct2
+          ? `所有闲家均已弃牌 · 庄家直接收池`
+          : settled.dealer_qualified
+            ? `庄家亮出【${settled.dealer_hand_rank_zh}】· 够格！开始逐席比牌`
+            : `庄家【${settled.dealer_hand_rank_zh}】不够格 (< A-K) · 底注 1:1 赔付、加注退还`,
       }
-      soundEngine.playQualify(settled.dealer_qualified, `qualify:${settled.round_id}`)
+      soundEngine.playQualify(allFoldedInAct2 || settled.dealer_qualified, `qualify:${settled.round_id}`)
     })
     t += ms(760)
 
@@ -1262,6 +1387,9 @@ export const useTableStore = defineStore('table', () => {
     disconnect()
     currentRoomId = roomId
     currentRoomToken = roomToken?.trim() || getRoomToken(roomId)
+    muted.value = soundEngine.isMuted()
+    volume.value = soundEngine.getVolume()
+    restoreRoomSession(roomId)
     roomAccessRequired.value = false
     roomAccessError.value = null
     manualClose = false
@@ -1321,8 +1449,15 @@ export const useTableStore = defineStore('table', () => {
           if (payload.phase === 'SHOWDOWN' && payload.last_settlement) {
             startShowdownSequence(payload, payload.last_settlement, wasFirstFrame)
           } else {
-            if (payload.last_settlement && !lastSettlementSnapshot.value) {
-              lastSettlementSnapshot.value = payload.last_settlement
+            if (payload.last_settlement) {
+              const isNewerSnapshot = lastSettlementSnapshot.value?.round_id !== payload.last_settlement.round_id
+              if (isNewerSnapshot || !lastSettlementSnapshot.value) {
+                lastSettlementSnapshot.value = payload.last_settlement
+                if (payload.round_seq > 0 && isNewerSnapshot) {
+                  lastSettlementRoundSeq.value = payload.round_seq
+                }
+                persistRoomSession()
+              }
             }
             if (payload.phase !== 'SHOWDOWN' && showdown.value.active) {
               resetShowdownPresentation()
@@ -1493,6 +1628,7 @@ export const useTableStore = defineStore('table', () => {
     eventLogs.value = []
     sessionRounds.value = []
     lastSettlementSnapshot.value = null
+    lastSettlementRoundSeq.value = null
     seatNicknames.value = {}
     dealerNicknameSnapshot.value = '庄家'
     otherRoomSeatConflict.value = null
@@ -1642,6 +1778,7 @@ export const useTableStore = defineStore('table', () => {
     eventLogs,
     sessionRounds,
     lastSettlementSnapshot,
+    lastSettlementRoundSeq,
     seatNicknames,
     dealerNicknameSnapshot,
     myPlayerSeat,

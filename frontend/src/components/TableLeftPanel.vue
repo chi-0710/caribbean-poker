@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type {
-  DealerSeat,
   PaytableRow,
   PlayerSeat,
   RoomStatePayload,
   RoundSettlementInfo,
   SessionRoundRecord,
 } from '../types/game'
+import { computeDealerRisk } from '../utils/dealerRisk'
 import { analyzeHand, resolveHandCategory } from '../utils/handSort'
 import AnimatedNumber from './AnimatedNumber.vue'
 
@@ -112,18 +112,27 @@ const sparklineData = computed(() => {
   return { points, polyline, area, zeroY, last, width, height, positive: running >= 0 }
 })
 
+/** Exact real-time dealer risk exposure metrics (shared formula with Dealer Console). */
+const liveDealerExposure = computed(() =>
+  computeDealerRisk(
+    props.state.dealer,
+    props.state.players,
+    props.state.rules,
+    props.state.phase
+  )
+)
+
 /** Dealer risk/bankroll health indicator. */
 const dealerRisk = computed(() => {
-  const dealer: DealerSeat | null = props.state.dealer
-  const minChips = props.state.rules.dealer_min_chips
-  if (!dealer) {
+  const exposure = liveDealerExposure.value
+  if (exposure.level === 'empty') {
     return {
       status: 'empty' as const,
-      label: '暂无庄家',
+      label: exposure.badgeLabel,
       ratio: 0,
-      barClass: 'bg-slate-600',
-      badgeClass: 'bg-slate-800 text-slate-400 border-slate-700',
-      hint: `需 ≥ ${minChips.toLocaleString()} 筹码可抢庄`,
+      barClass: exposure.barClass,
+      badgeClass: exposure.badgeClass,
+      hint: exposure.summaryHint,
     }
   }
   const capped = props.state.phase === 'SHOWDOWN' && props.state.last_settlement?.dealer_capped
@@ -150,32 +159,26 @@ const dealerRisk = computed(() => {
           : '本局庄家资金耗尽，按比例结算',
     }
   }
-  // Compare dealer bankroll against current total pot & min threshold
-  const cushionRatio = minChips > 0 ? Math.min(100, Math.round((dealer.chips / (minChips * 3)) * 100)) : 100
-  const lowBankroll = dealer.chips < minChips || (props.totalTablePot > 0 && dealer.chips < props.totalTablePot * 4)
-  if (lowBankroll) {
-    return {
-      status: 'warn' as const,
-      label: '资金偏紧',
-      ratio: Math.max(18, cushionRatio),
-      barClass: 'bg-gradient-to-r from-amber-500 to-orange-400',
-      badgeClass: 'bg-amber-500/20 text-amber-300 border-amber-400/50',
-      hint: '大牌赔付可能触发庄家爆仓封顶',
-    }
-  }
   return {
-    status: 'safe' as const,
-    label: '资金充裕',
-    ratio: Math.max(35, cushionRatio),
-    barClass: 'bg-gradient-to-r from-emerald-500 to-teal-300',
-    badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
-    hint: `庄家资金 ${dealer.chips.toLocaleString()} / 门槛 ${minChips.toLocaleString()}`,
+    status: exposure.level,
+    label: exposure.badgeLabel,
+    ratio: exposure.pressureRatio,
+    barClass: exposure.barClass,
+    badgeClass: exposure.badgeClass,
+    hint: exposure.summaryHint,
   }
 })
 
 const qualifyBadge = computed(() => {
   if (props.state.phase === 'SHOWDOWN' && props.state.last_settlement) {
-    return props.state.last_settlement.dealer_qualified
+    const settled = props.state.last_settlement
+    const allFolded =
+      settled.players.length > 0 &&
+      settled.players.every((p) => p.action === 'fold' || p.action === 'timeout_fold' || p.result_code === 'fold')
+    if (allFolded) {
+      return { text: '全员弃牌收池', cls: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50' }
+    }
+    return settled.dealer_qualified
       ? { text: '本局够格', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50' }
       : { text: '不够格·退加注', cls: 'bg-amber-500/20 text-amber-200 border-amber-400/50' }
   }
@@ -401,10 +404,12 @@ const qualifyBadge = computed(() => {
         </div>
       </div>
 
-      <!-- Dealer Bankroll Risk Bar -->
-      <div class="rounded-xl bg-black/30 border border-white/5 p-2.5 space-y-1.5">
+      <!-- Dealer Bankroll Risk Bar & Real-Time Exposure -->
+      <div class="rounded-xl bg-black/30 border border-white/5 p-2.5 space-y-2">
         <div class="flex items-center justify-between text-[11px]">
-          <span class="text-slate-400">庄家爆仓风控</span>
+          <span class="text-slate-300 font-semibold">
+            {{ state.my_role === 'dealer' ? '🛡️ 坐庄实时风险敞口' : '庄家爆仓风控' }}
+          </span>
           <span class="text-[10px] px-1.5 py-0.5 rounded-md border font-bold" :class="dealerRisk.badgeClass">
             {{ dealerRisk.label }}
           </span>
@@ -416,6 +421,65 @@ const qualifyBadge = computed(() => {
             :style="{ width: `${dealerRisk.ratio}%` }"
           />
         </div>
+
+        <!-- Dedicated Human Dealer Real-Time Exposure KPI Grid -->
+        <div
+          v-if="state.my_role === 'dealer' && liveDealerExposure.level !== 'empty'"
+          class="grid grid-cols-2 gap-1.5 pt-0.5"
+        >
+          <div class="rounded-lg bg-black/35 border border-white/5 px-2 py-1.5">
+            <div class="text-[9px] text-slate-400">
+              {{ liveDealerExposure.isProjectedWaiting ? '预估常规 (1:1)' : '常规敞口 (1:1)' }}
+            </div>
+            <div
+              class="text-xs font-mono font-black mt-0.5"
+              :class="liveDealerExposure.regularNetLoss > 0 ? 'text-amber-300' : 'text-emerald-300'"
+            >
+              {{
+                liveDealerExposure.regularNetLoss > 0
+                  ? `-${liveDealerExposure.regularNetLoss.toLocaleString()}`
+                  : '0'
+              }}
+            </div>
+          </div>
+          <div class="rounded-lg bg-black/35 border border-white/5 px-2 py-1.5">
+            <div class="text-[9px] text-slate-400">
+              {{
+                liveDealerExposure.cappedByHandLimit
+                  ? '封顶最高赔付'
+                  : liveDealerExposure.canBustOnExtreme
+                    ? '最高 (爆仓限)'
+                    : '最高理论赔付'
+              }}
+            </div>
+            <div
+              class="text-xs font-mono font-black mt-0.5"
+              :class="liveDealerExposure.actualMaxNetLoss > 0 ? 'text-rose-300' : 'text-emerald-300'"
+            >
+              {{
+                liveDealerExposure.actualMaxNetLoss > 0
+                  ? `-${liveDealerExposure.actualMaxNetLoss.toLocaleString()}`
+                  : '0'
+              }}
+            </div>
+          </div>
+          <div class="rounded-lg bg-black/35 border border-white/5 px-2 py-1.5">
+            <div class="text-[9px] text-slate-400">已锁弃牌收益</div>
+            <div class="text-xs font-mono font-black text-emerald-300 mt-0.5">
+              +{{ liveDealerExposure.lockedFoldGain.toLocaleString() }}
+            </div>
+          </div>
+          <div class="rounded-lg bg-black/35 border border-white/5 px-2 py-1.5">
+            <div class="text-[9px] text-slate-400">下庄安全余量</div>
+            <div
+              class="text-xs font-mono font-black mt-0.5"
+              :class="liveDealerExposure.thresholdCushion >= 0 ? 'text-emerald-300' : 'text-rose-300'"
+            >
+              {{ liveDealerExposure.thresholdCushion >= 0 ? '+' : '' }}{{ liveDealerExposure.thresholdCushion.toLocaleString() }}
+            </div>
+          </div>
+        </div>
+
         <p class="text-[10px] text-slate-400 leading-relaxed">
           {{ dealerRisk.hint }}；{{ state.rules.dealer_cap_rule }}。
         </p>

@@ -137,6 +137,11 @@ const displayDealerCards = computed(() => {
   }
   return slots
 })
+const isAllPlayersFolded = computed(() => {
+  const s = props.settlement
+  if (!s || s.players.length === 0) return false
+  return s.players.every((p) => p.action === 'fold' || p.action === 'timeout_fold' || p.result_code === 'fold')
+})
 </script>
 
 <template>
@@ -331,12 +336,16 @@ const displayDealerCards = computed(() => {
           <span
             class="px-2.5 py-1 rounded-full font-bold border animate-stamp-in"
             :class="
-              settlement.dealer_qualified
+              isAllPlayersFolded || settlement.dealer_qualified
                 ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50 shadow-[0_0_16px_rgba(16,185,129,0.28)]'
                 : 'bg-amber-500/15 text-amber-200 border-amber-400/50 shadow-[0_0_14px_rgba(251,191,36,0.2)]'
             "
           >
-            {{ settlement.dealer_qualified ? '✓' : '⚠' }} {{ settlement.dealer_hand_rank_zh }} · {{ settlement.dealer_qualified ? '够格' : '不够格 (<A-K)' }}
+            {{
+              isAllPlayersFolded
+                ? `✓ ${settlement.dealer_hand_rank_zh} · 全员弃牌收池`
+                : `${settlement.dealer_qualified ? '✓' : '⚠'} ${settlement.dealer_hand_rank_zh} · ${settlement.dealer_qualified ? '够格' : '不够格 (<A-K)'}`
+            }}
           </span>
           <span
             v-if="resultRevealed"

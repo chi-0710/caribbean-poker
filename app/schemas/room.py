@@ -44,11 +44,11 @@ class RoomCreateRequest(BaseModel):
     @model_validator(mode="after")
     def validate_bounds(self) -> "RoomCreateRequest":
         if self.max_ante < self.min_ante:
-            raise ValueError("max_ante must be greater than or equal to min_ante")
+            raise ValueError("最大底注不能小于最小底注")
         if self.dealer_min_chips < self.min_ante * 10:
-            raise ValueError("dealer_min_chips must be at least 10x min_ante")
+            raise ValueError("上庄最低筹码门槛不能小于最小底注的 10 倍")
         if self.max_loss_per_round is not None and self.max_loss_per_round < self.max_ante:
-            raise ValueError("max_loss_per_round must be greater than or equal to max_ante")
+            raise ValueError("单手赔付封顶不能小于最大底注")
         return self
 
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   createRoomApi,
@@ -47,6 +47,8 @@ const upgradeConfirm = ref('')
 const upgrading = ref(false)
 const upgradeError = ref('')
 const deletingRoomId = ref<number | null>(null)
+const pendingDeleteRoom = ref<RoomSummary | null>(null)
+const lobbyMuted = ref(soundEngine.isMuted())
 const roomFilter = ref<'all' | 'open_dealer' | 'waiting' | 'playing' | 'private'>('all')
 const jumpRoomInput = ref('')
 const jumpRoomError = ref('')
@@ -60,6 +62,47 @@ const newBettingTimeoutSeconds = ref(20)
 const newRoomIsPrivate = ref(false)
 const newRoomPassword = ref('')
 const showNewRoomPassword = ref(false)
+
+watch(newMinAnte, (val) => {
+  const num = Number(val)
+  if (Number.isFinite(num) && num >= 1) {
+    const minRequired = Math.max(100, Math.floor(num) * 10)
+    if (Number(newDealerMinChips.value) < minRequired) {
+      newDealerMinChips.value = minRequired
+    }
+  }
+})
+
+function toggleLobbyMute() {
+  lobbyMuted.value = soundEngine.toggleMute()
+  if (!lobbyMuted.value) {
+    soundEngine.playChip()
+  }
+}
+
+function localizeValidationDetail(
+  detail: string | { msg?: string }[] | undefined,
+  fallback: string
+): string {
+  const mapSingle = (raw: string): string => {
+    const cleaned = raw.replace(/^Value error,\s*/i, '').trim()
+    if (/max_ante must be greater than or equal to min_ante/i.test(cleaned)) {
+      return '最大底注不能小于最小底注'
+    }
+    if (/dealer_min_chips must be at least 10x min_ante/i.test(cleaned)) {
+      return '上庄最低筹码门槛不能小于最小底注的 10 倍'
+    }
+    if (/max_loss_per_round must be greater than or equal to max_ante/i.test(cleaned)) {
+      return '单手赔付封顶不能小于最大底注'
+    }
+    return cleaned || fallback
+  }
+  if (Array.isArray(detail)) {
+    const msgs = detail.map((d) => mapSingle(d.msg || '')).filter(Boolean)
+    return msgs.length > 0 ? msgs.join('；') : fallback
+  }
+  return typeof detail === 'string' && detail.trim() ? mapSingle(detail) : fallback
+}
 
 const SPACE_OR_CTRL_RE = /[\s\u0000-\u001f\u007f-\u009f]/
 const PASSCODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -138,7 +181,18 @@ async function loadRooms() {
   loadError.value = ''
   try {
     await Promise.all([auth.refreshMe(), auth.refreshReliefStatus()])
-    rooms.value = await fetchRoomsApi()
+    const fetched = await fetchRoomsApi()
+    // Keep Lobby clean by hiding idle empty solo practice rooms (reused automatically via AI Practice button)
+    rooms.value = fetched.filter(
+      (r) =>
+        !(
+          r.is_private &&
+          r.name.includes('单人练习') &&
+          r.phase === 'WAITING' &&
+          !r.has_dealer &&
+          r.player_count === 0
+        )
+    )
   } catch (err: unknown) {
     const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail
     loadError.value = typeof detail === 'string' ? detail : '加载房间列表失败，请检查网络后重试'
@@ -316,18 +370,23 @@ async function handleShareRoomCard(room: RoomSummary) {
   )
 }
 
-async function handleDeleteOwnedRoom(room: RoomSummary) {
+function requestDeleteOwnedRoom(room: RoomSummary) {
   if (deletingRoomId.value !== null) return
-  if (!window.confirm(`确认解散房间 #${room.id}「${room.name}」吗？（仅空闲无人房间可解散）`)) {
-    return
-  }
+  pendingDeleteRoom.value = room
+}
+
+async function confirmDeleteOwnedRoom() {
+  const room = pendingDeleteRoom.value
+  if (!room || deletingRoomId.value !== null) return
   deletingRoomId.value = room.id
   try {
     await deleteRoomApi(room.id)
+    pendingDeleteRoom.value = null
     showLobbyToast('success', `已解散房间「${room.name}」`)
     await loadRooms()
   } catch (err: unknown) {
     const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+    pendingDeleteRoom.value = null
     showLobbyToast('error', typeof detail === 'string' && detail ? detail : '无法解散房间（可能仍有玩家在座）')
   } finally {
     deletingRoomId.value = null
@@ -336,16 +395,36 @@ async function handleDeleteOwnedRoom(room: RoomSummary) {
 
 async function handleCreateRoom() {
   createError.value = ''
+  const trimmedName = newRoomName.value.trim()
+  if (trimmedName.length < 2 || trimmedName.length > 60) {
+    createError.value = '房间名称长度需为 2~60 个字符'
+    return
+  }
+  const minAnte = Number(newMinAnte.value)
+  const maxAnte = Number(newMaxAnte.value)
+  const dealerMin = Number(newDealerMinChips.value)
+  if (!Number.isInteger(minAnte) || minAnte < 1) {
+    createError.value = '最小底注必须为正整数'
+    return
+  }
+  if (!Number.isInteger(maxAnte) || maxAnte < minAnte) {
+    createError.value = '最大底注不能小于最小底注'
+    return
+  }
+  if (!Number.isInteger(dealerMin) || dealerMin < Math.max(100, minAnte * 10)) {
+    createError.value = `上庄最低筹码门槛不能小于最小底注的 10 倍（≥ ${Math.max(100, minAnte * 10).toLocaleString()}）`
+    return
+  }
   const rawMaxLoss = String(newMaxLossPerRound.value ?? '').trim()
   let parsedMaxLoss: number | null = null
   if (rawMaxLoss !== '') {
     if (!/^\d+$/.test(rawMaxLoss)) {
-      createError.value = '单手封顶金额必须为正整数，或留空表示不限制'
+      createError.value = '单手赔付封顶金额必须为正整数，或留空表示不限制'
       return
     }
     parsedMaxLoss = Number(rawMaxLoss)
-    if (!Number.isSafeInteger(parsedMaxLoss) || parsedMaxLoss < Number(newMaxAnte.value)) {
-      createError.value = `单手封顶金额必须大于等于最大底注（≥ ${Number(newMaxAnte.value).toLocaleString()}）`
+    if (!Number.isSafeInteger(parsedMaxLoss) || parsedMaxLoss < maxAnte) {
+      createError.value = `单手赔付封顶金额必须大于等于最大底注（≥ ${maxAnte.toLocaleString()}）`
       return
     }
   }
@@ -401,7 +480,7 @@ async function handleCreateRoom() {
     await router.push({ name: 'room', params: { id: created.id } })
   } catch (err: unknown) {
     const detail = (err as { response?: { data?: { detail?: string | { msg?: string }[] } } })?.response?.data?.detail
-    createError.value = Array.isArray(detail) ? detail.map((d) => d.msg).join('；') : detail || '创建失败'
+    createError.value = localizeValidationDetail(detail, '创建失败，请检查参数后重试')
   } finally {
     creating.value = false
   }
@@ -481,6 +560,25 @@ onMounted(loadRooms)
             <span>✨</span>
             <span class="hidden sm:inline"> 升级正式账号</span>
             <span class="sm:hidden"> 升级</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost px-2.5 py-1.5 rounded-xl text-xs font-semibold shrink-0 flex items-center gap-1"
+            :class="lobbyMuted ? 'text-slate-400 border-white/10' : 'text-amber-200 border-amber-400/30'"
+            :title="lobbyMuted ? '已静音，点击开启全局音效' : '音效已开启，点击静音'"
+            @click="toggleLobbyMute"
+          >
+            <svg v-if="lobbyMuted" class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <line x1="23" y1="9" x2="17" y2="15" />
+              <line x1="17" y1="9" x2="23" y2="15" />
+            </svg>
+            <svg v-else class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+            </svg>
+            <span class="hidden md:inline">{{ lobbyMuted ? '已静音' : '音效开' }}</span>
           </button>
           <button class="btn btn-ghost px-2.5 sm:px-3.5 py-1.5 rounded-xl text-xs font-semibold shrink-0" @click="router.push({ name: 'history' })">
             <span>📜</span>
@@ -573,21 +671,39 @@ onMounted(loadRooms)
                 v-if="auth.reliefStatus?.enabled && auth.reliefStatus.eligible"
                 type="button"
                 :disabled="auth.claimingRelief"
-                class="btn btn-emerald px-4 py-2.5 rounded-xl text-sm font-black animate-glow-pulse disabled:opacity-60"
+                class="btn btn-emerald px-4 py-2.5 rounded-xl text-sm font-black animate-glow-pulse disabled:opacity-60 inline-flex items-center gap-1.5"
                 @click="handleClaimRelief"
               >
-                {{
-                  auth.claimingRelief
-                    ? '领取中...'
-                    : `🆘 领每日低保 +${auth.reliefStatus.grant_amount.toLocaleString()}`
-                }}
+                <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10" />
+                  <circle cx="12" cy="12" r="4" />
+                  <line x1="4.93" y1="4.93" x2="9.17" y2="9.17" />
+                  <line x1="14.83" y1="14.83" x2="19.07" y2="19.07" />
+                  <line x1="14.83" y1="9.17" x2="19.07" y2="4.93" />
+                  <line x1="4.93" y1="19.07" x2="9.17" y2="14.83" />
+                </svg>
+                <span>
+                  {{
+                    auth.claimingRelief
+                      ? '领取中...'
+                      : `领每日低保 +${auth.reliefStatus.grant_amount.toLocaleString()}`
+                  }}
+                </span>
               </button>
               <span
                 v-else-if="auth.reliefStatus?.enabled"
-                class="px-3 py-2 rounded-xl bg-black/30 border border-white/10 text-xs text-slate-300"
+                class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-black/30 border border-white/10 text-xs text-slate-300"
                 :title="auth.reliefStatus.reason || '每日低保救济金'"
               >
-                🆘 每日低保：余 {{ auth.reliefStatus.remaining_today }}/{{ auth.reliefStatus.daily_limit }} 次（余额 &lt; {{ auth.reliefStatus.threshold.toLocaleString() }} 可领）
+                <svg class="w-3.5 h-3.5 text-amber-300 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10" />
+                  <circle cx="12" cy="12" r="4" />
+                  <line x1="4.93" y1="4.93" x2="9.17" y2="9.17" />
+                  <line x1="14.83" y1="14.83" x2="19.07" y2="19.07" />
+                  <line x1="14.83" y1="9.17" x2="19.07" y2="4.93" />
+                  <line x1="4.93" y1="19.07" x2="9.17" y2="14.83" />
+                </svg>
+                <span>每日低保：余 {{ auth.reliefStatus.remaining_today }}/{{ auth.reliefStatus.daily_limit }} 次（余额 &lt; {{ auth.reliefStatus.threshold.toLocaleString() }} 可领）</span>
               </span>
             </div>
           </div>
@@ -649,8 +765,15 @@ onMounted(loadRooms)
         "
       >
         <div class="flex items-start sm:items-center gap-3 min-w-0">
-          <div class="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-xl shrink-0">
-            🆘
+          <div class="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0">
+            <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" />
+              <circle cx="12" cy="12" r="4" />
+              <line x1="4.93" y1="4.93" x2="9.17" y2="9.17" />
+              <line x1="14.83" y1="14.83" x2="19.07" y2="19.07" />
+              <line x1="14.83" y1="9.17" x2="19.07" y2="4.93" />
+              <line x1="4.93" y1="19.07" x2="9.17" y2="14.83" />
+            </svg>
           </div>
           <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-2">
@@ -957,21 +1080,35 @@ onMounted(loadRooms)
             <button
               v-if="!auth.isGuest"
               type="button"
-              class="btn btn-ghost px-3 py-2.5 rounded-xl text-xs font-semibold shrink-0"
+              class="btn btn-ghost px-3 py-2.5 rounded-xl text-xs font-semibold shrink-0 inline-flex items-center gap-1 text-amber-200/90 hover:text-amber-100"
               title="一键复制邀请文案"
               @click="handleShareRoomCard(room)"
             >
-              📤
+              <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="18" cy="5" r="3" />
+                <circle cx="6" cy="12" r="3" />
+                <circle cx="18" cy="19" r="3" />
+                <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" />
+                <line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
+              </svg>
+              <span>邀请</span>
             </button>
             <button
               v-if="room.created_by === auth.user?.id"
               type="button"
               :disabled="deletingRoomId === room.id"
-              class="btn btn-danger-ghost px-3 py-2.5 rounded-xl text-xs font-semibold shrink-0 disabled:opacity-50"
+              class="btn btn-danger-ghost px-3 py-2.5 rounded-xl text-xs font-semibold shrink-0 inline-flex items-center justify-center disabled:opacity-50"
               title="解散此自建房间"
-              @click="handleDeleteOwnedRoom(room)"
+              @click="requestDeleteOwnedRoom(room)"
             >
-              {{ deletingRoomId === room.id ? '…' : '🗑️' }}
+              <span v-if="deletingRoomId === room.id">…</span>
+              <svg v-else class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                <path d="M10 11v6" />
+                <path d="M14 11v6" />
+                <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+              </svg>
             </button>
           </div>
         </div>
@@ -1153,13 +1290,20 @@ onMounted(loadRooms)
                 <input v-model.number="newMaxAnte" type="number" min="1" required class="input-field px-3 py-2 font-mono" />
               </div>
             </div>
-            <div class="grid grid-cols-2 gap-3">
+            <div class="grid grid-cols-2 gap-3 items-end">
               <div>
-                <label class="block text-xs text-slate-300 mb-1.5">上庄最低筹码门槛（≥ 10×最小底注）</label>
-                <input v-model.number="newDealerMinChips" type="number" min="100" required class="input-field px-3 py-2 font-mono" />
+                <label class="block text-xs text-slate-300 mb-1.5 whitespace-nowrap">上庄门槛（≥ 10×底注）</label>
+                <input
+                  v-model.number="newDealerMinChips"
+                  type="number"
+                  min="100"
+                  required
+                  class="input-field px-3 py-2 font-mono"
+                  @input="createError = ''"
+                />
               </div>
               <div>
-                <label class="block text-xs text-slate-300 mb-1.5">下注时间（5~120 秒）</label>
+                <label class="block text-xs text-slate-300 mb-1.5 whitespace-nowrap">下注时间（5~120 秒）</label>
                 <input
                   v-model.number="newBettingTimeoutSeconds"
                   type="number"
@@ -1274,6 +1418,55 @@ onMounted(loadRooms)
               </button>
             </div>
           </form>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- Custom Confirm Delete Room Modal -->
+    <Transition name="modal">
+      <div
+        v-if="pendingDeleteRoom"
+        class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        @click.self="pendingDeleteRoom = null"
+      >
+        <div class="modal-panel glass-panel border border-rose-500/45 rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl shadow-black/80">
+          <div class="flex items-start gap-3">
+            <div class="w-10 h-10 rounded-2xl bg-rose-500/15 border border-rose-400/40 flex items-center justify-center text-rose-300 shrink-0">
+              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                <path d="M10 11v6" />
+                <path d="M14 11v6" />
+                <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+              </svg>
+            </div>
+            <div class="min-w-0">
+              <h3 class="text-base font-display font-black text-white">确认解散房间</h3>
+              <p class="text-xs text-slate-300 mt-1 leading-relaxed">
+                确定永久解散房间
+                <span class="font-mono text-amber-200 font-bold">#{{ pendingDeleteRoom.id }}</span>
+                「<span class="text-white font-semibold">{{ pendingDeleteRoom.name }}</span>」吗？仅空闲无人房间可解散，解散后无法恢复。
+              </p>
+            </div>
+          </div>
+          <div class="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              :disabled="deletingRoomId !== null"
+              class="btn btn-ghost px-4 py-2 rounded-xl text-xs font-semibold disabled:opacity-50"
+              @click="pendingDeleteRoom = null"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              :disabled="deletingRoomId !== null"
+              class="btn px-4 py-2 rounded-xl text-xs font-black bg-gradient-to-r from-rose-600 to-rose-500 hover:from-rose-500 hover:to-rose-400 text-white border border-rose-300/40 disabled:opacity-50"
+              @click="confirmDeleteOwnedRoom"
+            >
+              {{ deletingRoomId !== null ? '解散中...' : '确认解散' }}
+            </button>
+          </div>
         </div>
       </div>
     </Transition>

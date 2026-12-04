@@ -92,6 +92,15 @@ async def list_rooms(
             continue
         stat = live_stats.get(room.id, {})
         is_private = room.password_hash is not None
+        has_dealer = bool(stat.get("has_dealer", False))
+        player_count = int(stat.get("player_count", 0))
+        phase = str(stat.get("phase", "WAITING"))
+        # Hide private solo practice rooms from other users and hide idle empty practice rooms from cluttering the lobby
+        if is_private and "单人练习" in room.name:
+            if room.created_by != current_user_id:
+                continue
+            if phase == "WAITING" and not has_dealer and player_count == 0:
+                continue
         has_access = (not is_private) or (
             current_user_id is not None and room.created_by == current_user_id
         )
@@ -109,11 +118,11 @@ async def list_rooms(
                 is_private=is_private,
                 created_by=room.created_by,
                 has_access=has_access,
-                has_dealer=bool(stat.get("has_dealer", False)),
+                has_dealer=has_dealer,
                 dealer_nickname=stat.get("dealer_nickname"),
-                player_count=int(stat.get("player_count", 0)),
+                player_count=player_count,
                 max_players=6,
-                phase=str(stat.get("phase", "WAITING")),
+                phase=phase,
             )
         )
     return summaries

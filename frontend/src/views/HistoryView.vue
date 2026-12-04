@@ -500,7 +500,17 @@ onMounted(loadAllData)
                       {{ bizTypeBadge(log.biz_type).label }}
                     </span>
                   </td>
-                  <td class="p-3.5 text-slate-200">{{ log.remark }}</td>
+                  <td class="p-3.5 text-slate-200">
+                    <div class="flex items-center flex-wrap gap-1.5">
+                      <span>{{ log.remark }}</span>
+                      <span
+                        v-if="log.round_id != null && !log.remark.includes(`#${log.round_id}`)"
+                        class="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/30 text-[10px] font-mono font-bold text-amber-200"
+                      >
+                        局 #{{ log.round_id }}
+                      </span>
+                    </div>
+                  </td>
                   <td
                     class="p-3.5 text-right font-mono font-black whitespace-nowrap"
                     :class="log.change_amount >= 0 ? 'text-emerald-400' : 'text-rose-400'"

@@ -291,7 +291,7 @@ async def persist_and_settle_round(
                 change_amount=settlement.dealer_net_profit,
                 balance_after=dealer.chips,
                 biz_type="ROUND_SETTLE",
-                remark=f"庄家结算{cap_note}",
+                remark=f"房间#{room_id} 局#{game_round.id} 庄家结算{cap_note}",
             )
         )
 
@@ -309,7 +309,7 @@ async def persist_and_settle_round(
                     change_amount=ps.total_return,
                     balance_after=player_user.chips,
                     biz_type="ROUND_SETTLE",
-                    remark=f"闲家结算({ps.result_code}) 牌型:{ps.hand_rank_zh}",
+                    remark=f"房间#{room_id} 局#{game_round.id} 闲家结算({ps.result_code}) 牌型:{ps.hand_rank_zh}",
                 )
             )
 

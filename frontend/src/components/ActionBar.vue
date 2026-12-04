@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type { DealerSeat, PlayerSeat, RulesConfig, TableReactionOption } from '../types/game'
+import type { DealerRiskMetrics } from '../utils/dealerRisk'
 import { analyzeHand } from '../utils/handSort'
 import PlayingCard from './PlayingCard.vue'
 
@@ -36,6 +37,8 @@ const props = withDefaults(
     dealer?: DealerSeat | null
     canDealerStart?: boolean
     dealerSummary?: DealerConsoleSummary | null
+    dealerRisk?: DealerRiskMetrics | null
+    showDealerRisk?: boolean
     isShowdownAnimating?: boolean
     showdownDealerText?: string | null
   }>(),
@@ -53,6 +56,8 @@ const props = withDefaults(
     dealer: null,
     canDealerStart: false,
     dealerSummary: null,
+    dealerRisk: null,
+    showDealerRisk: false,
     isShowdownAnimating: false,
     showdownDealerText: null,
   }
@@ -70,6 +75,7 @@ const emit = defineEmits<{
   claimRelief: []
   sendReaction: [reactionId: string]
   toggleReactions: []
+  toggleDealerRisk: []
   startRound: []
   skipShowdown: []
 }>()
@@ -283,6 +289,234 @@ defineExpose({
                   </template>
                 </div>
               </div>
+            </div>
+
+            <!-- Live Human Dealer Risk Exposure Pill + Detail Popover -->
+            <div v-if="dealerRisk && dealerRisk.level !== 'empty'" class="sm:relative" @click.stop>
+              <button
+                type="button"
+                class="flex flex-wrap items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-2xl border text-left transition-all"
+                :class="[
+                  showDealerRisk ? 'ring-1 ring-amber-300/70' : '',
+                  dealerRisk.level === 'danger' || dealerRisk.level === 'below_min'
+                    ? 'bg-rose-950/55 hover:bg-rose-950/75 border-rose-500/55 text-rose-100'
+                    : dealerRisk.level === 'warn'
+                      ? 'bg-amber-950/55 hover:bg-amber-950/75 border-amber-400/55 text-amber-100'
+                      : dealerRisk.level === 'locked_win'
+                        ? 'bg-emerald-950/60 hover:bg-emerald-950/80 border-emerald-400/60 text-emerald-100'
+                        : 'bg-black/45 hover:bg-black/60 border-white/15 hover:border-amber-400/45 text-slate-100',
+                ]"
+                title="点击查看真人坐庄实时风险敞口与逐席明细"
+                @click="$emit('toggleDealerRisk')"
+              >
+                <span
+                  class="px-1.5 py-0.5 rounded-md border text-[10px] font-black shrink-0"
+                  :class="dealerRisk.badgeClass"
+                >
+                  {{ dealerRisk.badgeLabel }}
+                </span>
+
+                <template v-if="dealerRisk.level === 'locked_win'">
+                  <span class="text-[11px] font-mono font-bold text-emerald-300">
+                    已锁收益 +{{ dealerRisk.lockedFoldGain.toLocaleString() }}
+                  </span>
+                </template>
+                <template v-else-if="phase === 'BETTING' || phase === 'ACTION'">
+                  <span class="text-[11px] font-mono text-slate-300">
+                    常规
+                    <b :class="dealerRisk.regularNetLoss > 0 ? 'text-amber-300' : 'text-emerald-300'">
+                      {{ dealerRisk.regularNetLoss > 0 ? `-${dealerRisk.regularNetLoss.toLocaleString()}` : '0' }}
+                    </b>
+                  </span>
+                  <span class="text-slate-600">·</span>
+                  <span class="text-[11px] font-mono text-slate-300">
+                    {{ dealerRisk.cappedByHandLimit ? '封顶' : dealerRisk.canBustOnExtreme ? '爆仓限' : '最高' }}
+                    <b :class="dealerRisk.actualMaxNetLoss > 0 ? 'text-rose-300' : 'text-emerald-300'">
+                      {{ dealerRisk.actualMaxNetLoss > 0 ? `-${dealerRisk.actualMaxNetLoss.toLocaleString()}` : '0' }}
+                    </b>
+                  </span>
+                  <span
+                    v-if="dealerRisk.lockedFoldGain > 0"
+                    class="hidden sm:inline-flex px-1.5 py-px rounded bg-emerald-500/20 border border-emerald-400/40 text-[10px] font-mono font-bold text-emerald-300"
+                  >
+                    弃牌 +{{ dealerRisk.lockedFoldGain.toLocaleString() }}
+                  </span>
+                </template>
+                <template v-else>
+                  <span class="text-[11px] font-mono text-slate-300">
+                    下庄余量
+                    <b :class="dealerRisk.thresholdCushion >= 0 ? 'text-emerald-300' : 'text-rose-300'">
+                      {{ dealerRisk.thresholdCushion >= 0 ? '+' : '' }}{{ dealerRisk.thresholdCushion.toLocaleString() }}
+                    </b>
+                  </span>
+                  <template v-if="phase === 'WAITING' && dealerRisk.projectedSeatCount > 0">
+                    <span class="hidden sm:inline text-slate-600">·</span>
+                    <span class="hidden sm:inline text-[11px] font-mono text-slate-400">
+                      预估常规
+                      <b class="text-amber-200">-{{ dealerRisk.regularNetLoss.toLocaleString() }}</b>
+                    </span>
+                  </template>
+                </template>
+
+                <span class="text-[10px] text-slate-400 ml-0.5">{{ showDealerRisk ? '▲' : '▼' }}</span>
+              </button>
+
+              <!-- Interactive Dealer Risk Breakdown Popover -->
+              <Transition name="fade">
+                <div
+                  v-if="showDealerRisk"
+                  class="absolute inset-x-3 sm:inset-x-auto sm:left-0 bottom-full mb-2 sm:w-[368px] rounded-2xl bg-[#091319] border border-amber-400/45 p-3.5 shadow-2xl shadow-black/90 z-50 space-y-3"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <div>
+                      <div class="text-xs font-black text-amber-200 flex items-center gap-1.5">
+                        <span>🛡️ 真人坐庄实时风险敞口</span>
+                      </div>
+                      <div class="text-[10px] text-slate-400 mt-0.5">
+                        {{
+                          dealerRisk.isProjectedWaiting
+                            ? `等待开局 · 按 ${dealerRisk.projectedSeatCount} 席满底注预估`
+                            : phase === 'BETTING' || phase === 'ACTION'
+                              ? `本局实测 · ${dealerRisk.calledSeatCount} 跟注 / ${dealerRisk.pendingSeatCount} 待决 / ${dealerRisk.foldedSeatCount} 弃牌`
+                              : '本局已进入摊牌结算'
+                        }}
+                      </div>
+                    </div>
+                    <span
+                      class="px-2 py-0.5 rounded-full border text-[10px] font-bold shrink-0"
+                      :class="dealerRisk.badgeClass"
+                    >
+                      {{ dealerRisk.badgeLabel }}
+                    </span>
+                  </div>
+
+                  <!-- Risk Pressure Meter -->
+                  <div class="space-y-1">
+                    <div class="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        class="h-full rounded-full transition-all duration-500"
+                        :class="dealerRisk.barClass"
+                        :style="{ width: `${dealerRisk.pressureRatio}%` }"
+                      />
+                    </div>
+                    <p class="text-[11px] text-slate-300 leading-snug">{{ dealerRisk.summaryHint }}</p>
+                  </div>
+
+                  <!-- 4-Card Exposure Breakdown -->
+                  <div class="grid grid-cols-2 gap-2 text-[11px]">
+                    <div class="rounded-xl bg-black/45 border border-white/10 p-2">
+                      <div class="text-[10px] text-slate-400">常规全赔 (1:1 高牌/一对)</div>
+                      <div
+                        class="font-mono font-black text-sm mt-0.5"
+                        :class="dealerRisk.regularNetLoss > 0 ? 'text-amber-300' : 'text-emerald-300'"
+                      >
+                        {{ dealerRisk.regularNetLoss > 0 ? `-${dealerRisk.regularNetLoss.toLocaleString()}` : '0' }}
+                      </div>
+                    </div>
+                    <div class="rounded-xl bg-black/45 border border-white/10 p-2">
+                      <div class="text-[10px] text-slate-400">中大牌参考 (同花 5:1)</div>
+                      <div
+                        class="font-mono font-black text-sm mt-0.5"
+                        :class="dealerRisk.midHandNetLoss > 0 ? 'text-orange-300' : 'text-emerald-300'"
+                      >
+                        {{ dealerRisk.midHandNetLoss > 0 ? `-${dealerRisk.midHandNetLoss.toLocaleString()}` : '0' }}
+                      </div>
+                    </div>
+                    <div class="rounded-xl bg-black/45 border border-white/10 p-2">
+                      <div class="text-[10px] text-slate-400">
+                        {{
+                          dealerRisk.cappedByHandLimit
+                            ? `极端封顶 (${dealerRisk.handCapPerSeat?.toLocaleString()}/手)`
+                            : dealerRisk.canBustOnExtreme
+                              ? `极端赔付 (爆仓保护)`
+                              : `极端理论 (${dealerRisk.maxPaytableMultiplier}:1)`
+                        }}
+                      </div>
+                      <div
+                        class="font-mono font-black text-sm mt-0.5"
+                        :class="dealerRisk.actualMaxNetLoss > 0 ? 'text-rose-300' : 'text-emerald-300'"
+                      >
+                        {{ dealerRisk.actualMaxNetLoss > 0 ? `-${dealerRisk.actualMaxNetLoss.toLocaleString()}` : '0' }}
+                      </div>
+                    </div>
+                    <div class="rounded-xl bg-black/45 border border-white/10 p-2">
+                      <div class="text-[10px] text-slate-400">下庄余量 (门槛 {{ dealerRisk.dealerMinChips.toLocaleString() }})</div>
+                      <div
+                        class="font-mono font-black text-sm mt-0.5"
+                        :class="dealerRisk.thresholdCushion >= 0 ? 'text-emerald-300' : 'text-rose-300'"
+                      >
+                        {{ dealerRisk.thresholdCushion >= 0 ? '+' : '' }}{{ dealerRisk.thresholdCushion.toLocaleString() }}
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Locked Fold Income + Effective Pool Strip -->
+                  <div class="flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-black/35 border border-white/5 text-[11px]">
+                    <span class="text-slate-400">
+                      已锁弃牌收益
+                      <b class="font-mono text-emerald-300 ml-1">+{{ dealerRisk.lockedFoldGain.toLocaleString() }}</b>
+                    </span>
+                    <span class="text-slate-400">
+                      可用赔付池
+                      <b class="font-mono text-amber-200 ml-1">{{ dealerRisk.effectivePool.toLocaleString() }}</b>
+                    </span>
+                  </div>
+
+                  <!-- Per-Seat Live Exposure List -->
+                  <div v-if="dealerRisk.seats.length > 0" class="space-y-1">
+                    <div class="text-[10px] font-semibold text-slate-400">
+                      {{ dealerRisk.isProjectedWaiting ? '逐席满底注预估敞口' : '逐席实时敞口明细' }}
+                    </div>
+                    <div class="space-y-1 max-h-32 overflow-y-auto thin-scrollbar pr-0.5">
+                      <div
+                        v-for="seat in dealerRisk.seats"
+                        :key="seat.seatNo"
+                        class="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-black/30 border border-white/5 text-[11px]"
+                      >
+                        <div class="flex items-center gap-1.5 min-w-0">
+                          <span class="font-mono text-[10px] text-slate-500">#{{ seat.seatNo }}</span>
+                          <span class="font-semibold text-slate-100 truncate">{{ seat.nickname }}</span>
+                          <span
+                            class="px-1 py-px rounded text-[9px] font-bold shrink-0"
+                            :class="
+                              seat.status === 'folded'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : seat.status === 'called'
+                                  ? 'bg-sky-500/20 text-sky-200'
+                                  : seat.status === 'unbet'
+                                    ? 'bg-slate-700/70 text-slate-400'
+                                    : 'bg-amber-500/20 text-amber-200'
+                            "
+                          >
+                            {{
+                              seat.status === 'folded'
+                                ? '已弃牌'
+                                : seat.status === 'called'
+                                  ? '已跟注'
+                                  : seat.status === 'unbet'
+                                    ? '未下注'
+                                    : dealerRisk.isProjectedWaiting
+                                      ? '满注预估'
+                                      : '待决策'
+                            }}
+                          </span>
+                        </div>
+                        <div class="font-mono text-[10px] shrink-0 text-right">
+                          <span v-if="seat.status === 'folded'" class="text-emerald-300 font-bold">
+                            +{{ seat.ante.toLocaleString() }}
+                          </span>
+                          <span v-else-if="seat.status === 'unbet'" class="text-slate-500">待下注</span>
+                          <span v-else class="text-slate-300">
+                            1:1 <b class="text-amber-300">-{{ seat.regularPayout.toLocaleString() }}</b>
+                            <span class="text-slate-600 mx-0.5">/</span>
+                            <b class="text-rose-300">-{{ seat.maxPayout.toLocaleString() }}</b>
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </Transition>
             </div>
 
             <button
@@ -605,6 +839,11 @@ defineExpose({
           <button
             type="button"
             :disabled="isActionPending"
+            :title="
+              phase !== 'WAITING' && dealer.leave_after_round
+                ? '已预约本局结束后下庄，再次点击可取消预约'
+                : undefined
+            "
             class="btn btn-danger-ghost px-3.5 py-2 rounded-xl text-xs font-semibold disabled:opacity-55 disabled:cursor-not-allowed"
             @click="$emit('leaveSeat')"
           >
@@ -614,7 +853,7 @@ defineExpose({
                 : phase === 'WAITING'
                   ? '下庄离座'
                   : dealer.leave_after_round
-                    ? '已预约下庄'
+                    ? '已预约下庄（点击取消）'
                     : '本局后下庄'
             }}
           </button>

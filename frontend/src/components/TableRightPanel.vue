@@ -20,11 +20,18 @@ const props = withDefaults(
     pendingAction?: string | null
     eventLogs: TableEventLog[]
     lastSettlement: RoundSettlementInfo | null
+    lastSettlementRoundSeq?: number | null
     seatNicknames: Record<number, string>
     dealerNickname: string
   }>(),
-  { bumpableBotSeatNo: null, volume: 0.75, pendingAction: null }
+  { bumpableBotSeatNo: null, volume: 0.75, pendingAction: null, lastSettlementRoundSeq: null }
 )
+
+const isLastSettlementAllFolded = computed(() => {
+  const s = props.lastSettlement
+  if (!s || s.players.length === 0) return false
+  return s.players.every((p) => p.action === 'fold' || p.action === 'timeout_fold' || p.result_code === 'fold')
+})
 
 const isActionPending = computed(() => props.pendingAction !== null)
 
@@ -285,7 +292,11 @@ function handleAddBot() {
           最近摊牌回放
         </h3>
         <span v-if="lastSettlement" class="text-[10px] font-mono text-slate-400">
-          局 #{{ lastSettlement.round_id }}
+          {{
+            lastSettlementRoundSeq
+              ? `第 ${lastSettlementRoundSeq} 局 · #${lastSettlement.round_id}`
+              : `局 #${lastSettlement.round_id}`
+          }}
         </span>
       </div>
 
@@ -324,9 +335,11 @@ function handleAddBot() {
                   ? lastSettlement.cap_reason === 'hand_limit' && !lastSettlement.bankroll_capped
                     ? 'bg-amber-500/20 text-amber-200 border-amber-400/60'
                     : 'bg-rose-500/20 text-rose-200 border-rose-500/50'
-                  : lastSettlement.dealer_qualified
-                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
-                    : 'bg-slate-700/70 text-slate-300 border-slate-600'
+                  : isLastSettlementAllFolded
+                    ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/40'
+                    : lastSettlement.dealer_qualified
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                      : 'bg-slate-700/70 text-slate-300 border-slate-600'
               "
             >
               {{
@@ -337,9 +350,11 @@ function handleAddBot() {
                     : lastSettlement.cap_reason === 'hand_limit' || lastSettlement.hand_capped
                       ? '单手封顶'
                       : '爆仓封顶'
-                  : lastSettlement.dealer_qualified
-                    ? '够格'
-                    : '不够格'
+                  : isLastSettlementAllFolded
+                    ? '全员弃牌'
+                    : lastSettlement.dealer_qualified
+                      ? '够格'
+                      : '不够格'
               }}
             </span>
           </div>

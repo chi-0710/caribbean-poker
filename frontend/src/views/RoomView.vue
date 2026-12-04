@@ -27,6 +27,7 @@ import WinOverlay from '../components/WinOverlay.vue'
 import { useAuthStore } from '../stores/auth'
 import { useTableStore } from '../stores/table'
 import type { PlayerSettlementInfo, RoomSummary, RoomUpdatePayload } from '../types/game'
+import { computeDealerRisk } from '../utils/dealerRisk'
 import { buildInviteShareText, copyToClipboard } from '../utils/invite'
 import { soundEngine } from '../utils/sound'
 
@@ -37,7 +38,9 @@ const table = useTableStore()
 
 const showPaytable = ref(false)
 const showVolumePopover = ref(false)
+const showMoreMenu = ref(false)
 const showReactions = ref(false)
+const showDealerRiskPopover = ref(false)
 const showShortcutsModal = ref(false)
 const actionBarRef = ref<InstanceType<typeof ActionBar> | null>(null)
 const stageMainRef = ref<HTMLElement | null>(null)
@@ -81,6 +84,7 @@ let enterRequestSeq = 0
 
 // Room owner governance modal state
 const showOwnerModal = ref(false)
+const showConfirmDissolveRoom = ref(false)
 const ownerSaving = ref(false)
 const ownerError = ref('')
 const ownerKickingUserId = ref<number | null>(null)
@@ -119,6 +123,7 @@ const isRoomOwner = computed(() =>
       (roomMeta.value?.created_by != null && roomMeta.value.created_by === auth.user?.id)
   )
 )
+const hasResolvedRoomName = computed(() => Boolean(table.state?.room_name || roomMeta.value?.name))
 const displayRoomName = computed(
   () => table.state?.room_name || roomMeta.value?.name || (Number.isFinite(roomId.value) ? `房间 #${roomId.value}` : '房间')
 )
@@ -261,17 +266,37 @@ async function handleSaveOwnerSettings() {
     payload.password = trimmedPwd
   }
   if (waiting) {
-    payload.min_ante = Math.floor(Number(ownerForm.value.min_ante))
-    payload.max_ante = Math.floor(Number(ownerForm.value.max_ante))
-    payload.dealer_min_chips = Math.floor(Number(ownerForm.value.dealer_min_chips))
-    payload.betting_timeout_seconds = Math.floor(Number(ownerForm.value.betting_timeout_seconds))
+    const minAnte = Math.floor(Number(ownerForm.value.min_ante))
+    const maxAnte = Math.floor(Number(ownerForm.value.max_ante))
+    const dealerMin = Math.floor(Number(ownerForm.value.dealer_min_chips))
+    const timeoutSec = Math.floor(Number(ownerForm.value.betting_timeout_seconds))
+    if (!Number.isFinite(minAnte) || minAnte < 1) {
+      ownerError.value = '最低底注须为正整数'
+      return
+    }
+    if (!Number.isFinite(maxAnte) || maxAnte < minAnte) {
+      ownerError.value = '最高底注不能小于最低底注'
+      return
+    }
+    if (!Number.isFinite(dealerMin) || dealerMin < Math.max(100, minAnte * 10)) {
+      ownerError.value = `上庄门槛不能小于最低底注的 10 倍（≥ ${Math.max(100, minAnte * 10).toLocaleString()}）`
+      return
+    }
+    if (!Number.isFinite(timeoutSec) || timeoutSec < 5 || timeoutSec > 120) {
+      ownerError.value = '下注时限须为 5~120 秒之间的整数'
+      return
+    }
+    payload.min_ante = minAnte
+    payload.max_ante = maxAnte
+    payload.dealer_min_chips = dealerMin
+    payload.betting_timeout_seconds = timeoutSec
     const rawCap = String(ownerForm.value.max_loss_per_round ?? '').trim()
     if (!rawCap) {
       payload.clear_max_loss_per_round = true
     } else {
       const capNum = Math.floor(Number(rawCap))
-      if (!Number.isFinite(capNum) || capNum < 10) {
-        ownerError.value = '单手止损封顶须为不小于 10 的整数（留空表示不封顶）'
+      if (!Number.isFinite(capNum) || capNum < maxAnte) {
+        ownerError.value = `单手赔付封顶须为不小于最高底注（≥ ${maxAnte.toLocaleString()}）的整数，或留空不封顶`
         return
       }
       payload.max_loss_per_round = capNum
@@ -323,7 +348,7 @@ async function handleOwnerKick(userId: number, nickname: string) {
   }
 }
 
-async function handleOwnerDeleteRoom() {
+function requestOwnerDeleteRoom() {
   if (ownerDeleting.value || !Number.isInteger(roomId.value)) return
   ownerError.value = ''
   if (table.state && table.state.phase !== 'WAITING') {
@@ -334,9 +359,12 @@ async function handleOwnerDeleteRoom() {
     ownerError.value = '请先等待其他玩家离座或将其移出房间后再解散'
     return
   }
-  if (!window.confirm(`确认永久解散房间「${displayRoomName.value}」吗？解散后将无法恢复。`)) {
-    return
-  }
+  showConfirmDissolveRoom.value = true
+}
+
+async function confirmOwnerDeleteRoom() {
+  if (ownerDeleting.value || !Number.isInteger(roomId.value)) return
+  ownerError.value = ''
   ownerDeleting.value = true
   try {
     if (table.state?.my_role !== null) {
@@ -346,10 +374,12 @@ async function handleOwnerDeleteRoom() {
     await deleteRoomApi(roomId.value)
     clearOwnedRoomPasswordHint(roomId.value)
     clearRoomToken(roomId.value)
+    showConfirmDissolveRoom.value = false
     showOwnerModal.value = false
     table.disconnect()
     void router.push({ name: 'lobby' })
   } catch (err: unknown) {
+    showConfirmDissolveRoom.value = false
     const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail
     ownerError.value = typeof detail === 'string' && detail ? detail : '解散房间失败，请稍后重试'
   } finally {
@@ -565,6 +595,12 @@ const isDealerPov = computed(
   () => viewState.value?.my_role === 'dealer' && table.dealerFirstPerson
 )
 
+const dealerRiskMetrics = computed(() => {
+  const s = viewState.value
+  if (!s || s.my_role !== 'dealer') return null
+  return computeDealerRisk(s.dealer, s.players, s.rules, s.phase)
+})
+
 const dealerConsoleSummary = computed(() => {
   const s = viewState.value
   if (!s || s.my_role !== 'dealer') return null
@@ -592,7 +628,14 @@ const showdownDealerText = computed(() => {
       ? '✨ 关键第 5 张 · 正在检验庄家是否够格…'
       : `庄家逐张开牌中 (${table.showdown.dealerRevealedCount}/5)…`
   }
-  const qual = settled.dealer_qualified ? '够格' : '不够格 (<A-K)'
+  const allFolded =
+    settled.players.length > 0 &&
+    settled.players.every((p) => p.action === 'fold' || p.action === 'timeout_fold' || p.result_code === 'fold')
+  const qual = allFolded
+    ? '全员弃牌收池'
+    : settled.dealer_qualified
+      ? '够格'
+      : '不够格 (<A-K)'
   if (table.showdown.active && !table.showdown.dealerResultRevealed) {
     return `庄家【${settled.dealer_hand_rank_zh}】· ${qual}`
   }
@@ -917,15 +960,24 @@ function handleGlobalClick() {
   if (showVolumePopover.value) {
     showVolumePopover.value = false
   }
+  if (showMoreMenu.value) {
+    showMoreMenu.value = false
+  }
   if (showReactions.value) {
     showReactions.value = false
+  }
+  if (showDealerRiskPopover.value) {
+    showDealerRiskPopover.value = false
   }
 }
 
 function handleKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') {
+    if (showConfirmDissolveRoom.value) showConfirmDissolveRoom.value = false
     if (showVolumePopover.value) showVolumePopover.value = false
+    if (showMoreMenu.value) showMoreMenu.value = false
     if (showReactions.value) showReactions.value = false
+    if (showDealerRiskPopover.value) showDealerRiskPopover.value = false
     if (showShortcutsModal.value) showShortcutsModal.value = false
     if (showInviteModal.value) showInviteModal.value = false
     if (showOwnerModal.value) showOwnerModal.value = false
@@ -949,6 +1001,7 @@ function handleKeydown(event: KeyboardEvent) {
   if (
     needsPassword.value ||
     showLeaveConfirm.value ||
+    showConfirmDissolveRoom.value ||
     showOwnerModal.value ||
     showInviteModal.value ||
     showPaytable.value ||
@@ -1092,31 +1145,34 @@ onUnmounted(() => {
 <template>
   <div class="relative h-screen casino-bg flex flex-col overflow-hidden">
     <!-- Top Room Navbar -->
-    <header class="relative z-20 glass-panel !border-x-0 !border-t-0 px-2 sm:px-4 h-14 flex items-center justify-between gap-1.5 sm:gap-2 shrink-0">
-      <div class="flex items-center gap-1.5 sm:gap-3 min-w-0">
-        <button class="btn btn-ghost px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold shrink-0" @click="handleBackToLobby">
+    <header class="relative z-30 glass-panel !border-x-0 !border-t-0 px-2 sm:px-4 h-14 flex items-center justify-between gap-2 shrink-0">
+      <div class="flex items-center gap-1.5 sm:gap-2.5 flex-1 min-w-0 overflow-hidden">
+        <button class="btn btn-ghost px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold shrink-0 whitespace-nowrap" @click="handleBackToLobby">
           ← 大厅
         </button>
-        <div class="flex items-center gap-1.5 sm:gap-2 min-w-0">
-          <span class="font-display font-bold text-gold-gradient text-xs sm:text-base truncate">
+        <div class="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 overflow-hidden">
+          <span
+            class="font-display font-bold text-gold-gradient text-xs sm:text-sm xl:text-base truncate min-w-0"
+            :title="displayRoomName"
+          >
             {{ displayRoomName }}
           </span>
           <span
             v-if="auth.isGuest"
-            class="hidden md:inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/50 text-[10px] font-bold text-cyan-200 shrink-0"
+            class="hidden lg:inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/50 text-[10px] font-bold text-cyan-200 shrink-0"
             title="游客 AI 试玩沙盒：试玩筹码与战绩不带入正式服"
           >
-            🧪 AI 试玩沙盒
+            🧪 试玩沙盒
           </span>
           <span
             v-else-if="isRoomOwner"
-            class="hidden md:inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-[10px] font-bold text-amber-200 shrink-0"
+            class="hidden xl:inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-[10px] font-bold text-amber-200 shrink-0"
             title="你是该房间房主，可随时修改房间配置或管理成员"
           >
             👑 房主
           </span>
           <span
-            v-if="Number.isInteger(roomId) && roomId >= 1"
+            v-if="Number.isInteger(roomId) && roomId >= 1 && (hasResolvedRoomName || isPrivateRoom)"
             class="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/15 border border-amber-400/35 text-[11px] font-mono font-bold text-amber-200 shrink-0"
           >
             <span v-if="isPrivateRoom" title="私密房间">🔒</span>
@@ -1124,66 +1180,73 @@ onUnmounted(() => {
           </span>
           <span
             v-if="table.state"
-            class="hidden md:inline-flex items-center gap-1.5 text-[11px] text-slate-300 font-mono bg-black/35 border border-white/10 px-2.5 py-0.5 rounded-full shrink-0"
+            class="hidden xl:inline-flex items-center gap-1.5 text-[11px] text-slate-300 font-mono bg-black/35 border border-white/10 px-2.5 py-0.5 rounded-full shrink-0"
+            :title="`Ante ${table.state.rules.min_ante}~${table.state.rules.max_ante} | 上庄 ≥ ${table.state.rules.dealer_min_chips.toLocaleString()}${table.state.rules.max_loss_per_round != null ? ` | 单手封顶 ${table.state.rules.max_loss_per_round.toLocaleString()}` : ''} | 下注 ${table.state.rules.betting_timeout_seconds}s`"
           >
             <span class="text-amber-300/90">Ante {{ table.state.rules.min_ante }}~{{ table.state.rules.max_ante }}</span>
-            <span class="text-slate-600">|</span>
-            <span>上庄 ≥ {{ table.state.rules.dealer_min_chips.toLocaleString() }}</span>
             <template v-if="table.state.rules.max_loss_per_round != null">
               <span class="text-slate-600">|</span>
-              <span class="text-rose-300/90">单手封顶 {{ table.state.rules.max_loss_per_round.toLocaleString() }}</span>
+              <span class="text-rose-300/90">封顶 {{ table.state.rules.max_loss_per_round.toLocaleString() }}</span>
             </template>
-            <span class="text-slate-600">|</span>
-            <span class="text-sky-300/90">下注 {{ table.state.rules.betting_timeout_seconds }}s</span>
+            <span class="hidden 2xl:inline text-slate-600">|</span>
+            <span class="hidden 2xl:inline">上庄 ≥ {{ table.state.rules.dealer_min_chips.toLocaleString() }}</span>
+            <span class="hidden 2xl:inline text-slate-600">|</span>
+            <span class="hidden 2xl:inline text-sky-300/90">下注 {{ table.state.rules.betting_timeout_seconds }}s</span>
           </span>
         </div>
       </div>
 
-      <div class="flex items-center gap-1 sm:gap-2 shrink-0">
-        <!-- Room Owner Governance button (formal accounts only; guest sandbox rooms are fixed) -->
+      <div class="flex items-center gap-1 sm:gap-1.5 shrink-0">
+        <!-- Room Owner Governance button (md+; on < md available inside More Menu) -->
         <button
           v-if="isRoomOwner && !auth.isGuest && table.state"
-          class="btn px-2 sm:px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-400/45 transition-colors"
+          class="hidden md:inline-flex btn px-2 xl:px-2.5 py-1 rounded-lg text-xs font-semibold items-center gap-1 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-400/45 transition-colors"
           title="房主管理：修改房间规则、密码、移出成员或解散房间"
           @click="openOwnerModal"
         >
           <span>⚙️</span>
-          <span class="hidden sm:inline">房主管理</span>
+          <span class="hidden xl:inline">管理</span>
         </button>
 
-        <!-- Invite Share Modal button (hidden for guest solo sandbox rooms) -->
+        <!-- Invite Share Modal button (md+; on < md available inside More Menu) -->
         <button
           v-if="!auth.isGuest && Number.isInteger(roomId) && roomId >= 1 && !loadRoomError"
-          class="btn px-2 sm:px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 border bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border-amber-400/40 transition-colors"
+          class="hidden md:inline-flex btn px-2 xl:px-2.5 py-1 rounded-lg text-xs font-semibold items-center gap-1 border bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border-amber-400/40 transition-colors"
           title="生成结构化邀请文案与直达链接"
           @click="openInviteModal"
         >
-          <span>📤</span>
-          <span class="hidden sm:inline">邀请</span>
+          <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="18" cy="5" r="3" />
+            <circle cx="6" cy="12" r="3" />
+            <circle cx="18" cy="19" r="3" />
+            <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" />
+            <line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
+          </svg>
+          <span class="hidden xl:inline">邀请</span>
         </button>
 
         <!-- Mobile / Tablet drawer triggers (< lg) -->
         <button
           v-if="table.state"
-          class="lg:hidden btn btn-ghost px-2 sm:px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1"
+          class="lg:hidden btn btn-ghost px-2 py-1 rounded-lg text-xs font-semibold flex items-center gap-1"
           title="数据与赔率"
           @click="mobileDrawer = 'left'"
         >
           <span>📊</span>
-          <span class="hidden sm:inline">数据赔率</span>
+          <span class="hidden md:inline">赔率</span>
         </button>
         <button
           v-if="table.state"
-          class="lg:hidden btn btn-ghost px-2 sm:px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1"
+          class="lg:hidden btn btn-ghost px-2 py-1 rounded-lg text-xs font-semibold flex items-center gap-1"
           title="战况与桌控"
           @click="mobileDrawer = 'right'"
         >
           <span>📡</span>
-          <span class="hidden sm:inline">战况桌控</span>
+          <span class="hidden md:inline">战况</span>
         </button>
 
         <!-- Desktop sidebar collapse/expand toggles (lg+) -->
-        <div v-if="table.state" class="hidden lg:flex items-center gap-1 bg-black/30 p-0.5 rounded-lg border border-white/10">
+        <div v-if="table.state" class="hidden lg:flex items-center gap-0.5 bg-black/30 p-0.5 rounded-lg border border-white/10">
           <button
             class="px-2 py-1 rounded-md text-[11px] font-semibold transition-colors"
             :class="showLeftSidebar ? 'bg-amber-500/20 text-amber-200' : 'text-slate-400 hover:text-white'"
@@ -1205,15 +1268,16 @@ onUnmounted(() => {
         <!-- Connection / Lock status -->
         <span
           v-if="needsPassword"
-          class="flex items-center gap-1 text-[11px] px-2 sm:px-2.5 py-1 rounded-full font-semibold border bg-amber-500/15 text-amber-200 border-amber-400/40"
+          class="hidden sm:flex items-center gap-1 text-[11px] px-2 py-1 rounded-full font-semibold border bg-amber-500/15 text-amber-200 border-amber-400/40"
         >
           <span>🔒</span>
           <span class="hidden xl:inline">需密码解锁</span>
         </span>
         <span
           v-else-if="!loadRoomError"
-          class="flex items-center gap-1.5 text-[11px] px-1.5 sm:px-2.5 py-1 rounded-full font-semibold border"
+          class="hidden sm:flex items-center gap-1.5 text-[11px] px-2 py-1 rounded-full font-semibold border"
           :class="table.connected ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30' : 'bg-rose-500/10 text-rose-300 border-rose-500/30'"
+          :title="table.connected ? '实时同步中' : checkingAccess ? '校验中...' : '重连中...'"
         >
           <span class="relative flex w-2 h-2">
             <span
@@ -1222,12 +1286,13 @@ onUnmounted(() => {
             />
             <span class="relative inline-flex w-2 h-2 rounded-full" :class="table.connected ? 'bg-emerald-400' : 'bg-rose-400'" />
           </span>
-          <span class="hidden xl:inline">{{ table.connected ? '实时同步' : checkingAccess ? '校验中...' : '重连中...' }}</span>
+          <span class="hidden 2xl:inline">{{ table.connected ? '实时同步' : checkingAccess ? '校验中...' : '重连中...' }}</span>
         </span>
 
+        <!-- Dealer POV toggle (md+; on < md inside More Menu) -->
         <button
           v-if="viewState?.my_role === 'dealer'"
-          class="btn btn-ghost px-2 sm:px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1"
+          class="hidden md:inline-flex btn btn-ghost px-2 py-1 rounded-lg text-xs font-semibold items-center gap-1"
           :class="table.dealerFirstPerson ? 'border-amber-400/60 text-amber-200 bg-amber-500/15' : ''"
           :title="
             table.dealerFirstPerson
@@ -1237,28 +1302,30 @@ onUnmounted(() => {
           @click="handleToggleDealerPov"
         >
           <span>{{ table.dealerFirstPerson ? '👑' : '👁️' }}</span>
-          <span class="hidden sm:inline">{{ table.dealerFirstPerson ? '坐庄视角' : '经典视角' }}</span>
+          <span class="hidden 2xl:inline">{{ table.dealerFirstPerson ? '坐庄视角' : '经典视角' }}</span>
         </button>
 
+        <!-- Showdown Pace toggle (lg+; on < lg inside More Menu) -->
         <button
           v-if="table.state"
-          class="hidden sm:flex btn btn-ghost px-2.5 py-1 rounded-lg text-xs font-semibold items-center gap-1"
+          class="hidden lg:inline-flex btn btn-ghost px-2 py-1 rounded-lg text-xs font-semibold items-center gap-1"
           :class="table.showdownPace === 'fast' ? 'border-amber-400/50 text-amber-200' : ''"
           :title="table.showdownPace === 'fast' ? '当前：极速开牌（点击切换标准沉浸节奏）' : '当前：标准开牌（点击切换极速节奏）'"
           @click="table.toggleShowdownPace()"
         >
           <span>{{ table.showdownPace === 'fast' ? '⚡' : '🎬' }}</span>
-          <span class="hidden xl:inline">{{ table.showdownPace === 'fast' ? '极速' : '标准' }}</span>
+          <span class="hidden 2xl:inline">{{ table.showdownPace === 'fast' ? '极速' : '标准' }}</span>
         </button>
 
-        <div class="relative flex items-center" @click.stop>
+        <!-- Sound volume popover (sm+; on < sm inside More Menu) -->
+        <div class="hidden sm:flex relative items-center" @click.stop>
           <button
-            class="btn btn-ghost px-2 sm:px-2.5 py-1 rounded-lg text-xs flex items-center gap-1"
+            class="btn btn-ghost px-2 py-1 rounded-lg text-xs flex items-center gap-1"
             :title="table.muted ? '开启音效 / 调节音量' : `当前音量 ${Math.round(table.volume * 100)}%（点击调节）`"
-            @click="showVolumePopover = !showVolumePopover"
+            @click="showVolumePopover = !showVolumePopover; showMoreMenu = false"
           >
             <span>{{ table.muted || table.volume <= 0 ? '🔇' : table.volume < 0.45 ? '🔉' : '🔊' }}</span>
-            <span class="hidden xl:inline text-[11px] font-mono text-slate-300">
+            <span class="hidden 2xl:inline text-[11px] font-mono text-slate-300">
               {{ table.muted ? '0%' : `${Math.round(table.volume * 100)}%` }}
             </span>
           </button>
@@ -1306,7 +1373,7 @@ onUnmounted(() => {
 
         <button
           v-if="table.state"
-          class="hidden sm:inline-flex btn btn-ghost px-2 py-1 rounded-lg text-xs items-center gap-1"
+          class="hidden lg:inline-flex btn btn-ghost px-2 py-1 rounded-lg text-xs items-center gap-1"
           title="键盘快捷键说明 (?)"
           @click="showShortcutsModal = true"
         >
@@ -1315,13 +1382,100 @@ onUnmounted(() => {
 
         <button
           v-if="table.state"
-          class="hidden sm:inline-flex btn px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-xs text-amber-300 border border-amber-500/40 font-semibold"
+          class="hidden md:inline-flex btn px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-xs text-amber-300 border border-amber-500/40 font-semibold whitespace-nowrap"
           @click="showPaytable = true"
         >
           赔率表
         </button>
 
-        <div class="flex items-center gap-1 text-[11px] sm:text-xs font-mono font-bold text-amber-300 bg-black/45 px-2 sm:px-3 py-1 rounded-lg border border-amber-400/30 shadow-inner shrink-0">
+        <!-- Compact Overflow Menu (< lg): houses owner management, invite, POV, pace, sound, paytable without ever colliding with header -->
+        <div v-if="!loadRoomError" class="lg:hidden relative flex items-center" @click.stop>
+          <button
+            type="button"
+            class="btn btn-ghost px-2 py-1 rounded-lg text-xs font-bold flex items-center justify-center"
+            title="更多牌桌功能"
+            aria-label="更多牌桌功能"
+            @click="showMoreMenu = !showMoreMenu; showVolumePopover = false"
+          >
+            ⋯
+          </button>
+          <Transition name="fade">
+            <div
+              v-if="showMoreMenu"
+              class="absolute right-0 top-full mt-2 w-48 rounded-2xl bg-[#091319] border border-amber-400/35 p-2 shadow-2xl shadow-black/90 z-50 space-y-1 text-xs"
+            >
+              <div
+                v-if="!needsPassword"
+                class="flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-black/40 border border-white/5 text-[11px]"
+              >
+                <span class="text-slate-400">连接状态</span>
+                <span :class="table.connected ? 'text-emerald-300 font-semibold' : 'text-rose-300 font-semibold'">
+                  ● {{ table.connected ? '实时同步' : checkingAccess ? '校验中...' : '重连中...' }}
+                </span>
+              </div>
+              <button
+                v-if="isRoomOwner && !auth.isGuest && table.state"
+                type="button"
+                class="w-full text-left px-2.5 py-2 rounded-xl hover:bg-indigo-500/15 text-indigo-200 font-semibold flex items-center gap-2"
+                @click="showMoreMenu = false; openOwnerModal()"
+              >
+                <span>⚙️</span><span>房主管理</span>
+              </button>
+              <button
+                v-if="!auth.isGuest && Number.isInteger(roomId) && roomId >= 1"
+                type="button"
+                class="w-full text-left px-2.5 py-2 rounded-xl hover:bg-amber-500/15 text-amber-200 font-semibold flex items-center gap-2"
+                @click="showMoreMenu = false; openInviteModal()"
+              >
+                <span>🔗</span><span>分享邀请</span>
+              </button>
+              <button
+                v-if="viewState?.my_role === 'dealer'"
+                type="button"
+                class="w-full text-left px-2.5 py-2 rounded-xl hover:bg-white/10 text-amber-100 font-semibold flex items-center gap-2"
+                @click="showMoreMenu = false; handleToggleDealerPov()"
+              >
+                <span>{{ table.dealerFirstPerson ? '👁️' : '👑' }}</span>
+                <span>{{ table.dealerFirstPerson ? '切回经典视角' : '切换坐庄视角' }}</span>
+              </button>
+              <button
+                v-if="table.state"
+                type="button"
+                class="w-full text-left px-2.5 py-2 rounded-xl hover:bg-white/10 text-slate-200 font-semibold flex items-center gap-2"
+                @click="showMoreMenu = false; table.toggleShowdownPace()"
+              >
+                <span>{{ table.showdownPace === 'fast' ? '🎬' : '⚡' }}</span>
+                <span>{{ table.showdownPace === 'fast' ? '切换标准开牌' : '切换极速开牌' }}</span>
+              </button>
+              <button
+                type="button"
+                class="w-full text-left px-2.5 py-2 rounded-xl hover:bg-white/10 text-slate-200 font-semibold flex items-center gap-2"
+                @click="table.toggleMute()"
+              >
+                <span>{{ table.muted || table.volume <= 0 ? '🔇' : '🔊' }}</span>
+                <span>{{ table.muted || table.volume <= 0 ? '音效：已静音' : `音效：${Math.round(table.volume * 100)}%` }}</span>
+              </button>
+              <button
+                v-if="table.state"
+                type="button"
+                class="w-full text-left px-2.5 py-2 rounded-xl hover:bg-amber-500/15 text-amber-300 font-semibold flex items-center gap-2"
+                @click="showMoreMenu = false; showPaytable = true"
+              >
+                <span>📖</span><span>规则与赔率表</span>
+              </button>
+              <button
+                v-if="table.state"
+                type="button"
+                class="w-full text-left px-2.5 py-2 rounded-xl hover:bg-white/10 text-slate-300 font-semibold flex items-center gap-2"
+                @click="showMoreMenu = false; showShortcutsModal = true"
+              >
+                <span>⌨️</span><span>快捷键说明</span>
+              </button>
+            </div>
+          </Transition>
+        </div>
+
+        <div class="flex items-center gap-1 text-[11px] sm:text-xs font-mono font-bold text-amber-300 bg-black/45 px-2 sm:px-2.5 py-1 rounded-lg border border-amber-400/30 shadow-inner shrink-0">
           <span>🪙</span>
           <AnimatedNumber :value="auth.user?.chips ?? 0" />
         </div>
@@ -1392,11 +1546,11 @@ onUnmounted(() => {
         </div>
 
         <div
-          class="relative max-w-5xl w-full mx-auto flex flex-col gap-3.5 sm:gap-4 my-auto py-2"
+          class="relative max-w-5xl w-full mx-auto flex flex-col gap-3.5 sm:gap-4 sm:my-auto pt-4 pb-2 sm:py-3"
           :class="povFlipping ? 'stage-pov-flip' : ''"
         >
-          <!-- Dealer Seat Zone (order-1 in Classic POV, order-3 bottom main seat in Dealer POV) -->
-          <div ref="dealerZoneRef" class="w-full" :class="isDealerPov ? 'order-3' : 'order-1'">
+          <!-- Dealer Seat Zone (on mobile < sm always visible first so MY BANK stays above the fold; on sm+ glides to bottom in Dealer POV) -->
+          <div ref="dealerZoneRef" class="w-full" :class="isDealerPov ? 'order-1 sm:order-3' : 'order-1'">
             <DealerSeat
               :dealer="viewState.dealer"
               :dealer-min-chips="viewState.rules.dealer_min_chips"
@@ -1507,8 +1661,8 @@ onUnmounted(() => {
             </Transition>
           </div>
 
-          <!-- Player Seats Zone (order-3 in Classic POV, order-1 opponent row at top in Dealer POV) -->
-          <div ref="playersZoneRef" class="w-full" :class="isDealerPov ? 'order-1' : 'order-3'">
+          <!-- Player Seats Zone (order-3 on mobile and in Classic POV; sm:order-1 opponent row at top in Dealer POV) -->
+          <div ref="playersZoneRef" class="w-full" :class="isDealerPov ? 'order-3 sm:order-1' : 'order-3'">
             <TransitionGroup tag="div" name="list" class="grid gap-3.5 sm:gap-4" :class="seatsGridClass">
               <PlayerSeat
                 v-for="(seatNo, i) in visibleSeatNos"
@@ -1546,9 +1700,12 @@ onUnmounted(() => {
           </div>
         </Transition>
 
-        <!-- Phase announcement banner -->
-        <div class="pointer-events-none fixed inset-0 z-40 flex items-center justify-center">
-          <Transition name="banner">
+        <!-- Phase announcement banner (mode="out-in" prevents overlapping banners; lifted slightly in Dealer POV so it never covers MY BANK badge) -->
+        <div
+          class="pointer-events-none fixed inset-0 z-40 flex items-center justify-center"
+          :class="isDealerPov ? 'pb-28 sm:pb-24' : ''"
+        >
+          <Transition name="banner" mode="out-in">
             <div v-if="announce" :key="announce.key" class="flex flex-col items-center">
               <div class="absolute w-[120vw] h-28 bg-gradient-to-r from-transparent via-black/60 to-transparent" />
               <div
@@ -1580,6 +1737,7 @@ onUnmounted(() => {
           :pending-action="table.pendingAction"
           :event-logs="table.eventLogs"
           :last-settlement="table.lastSettlementSnapshot"
+          :last-settlement-round-seq="table.lastSettlementRoundSeq"
           :seat-nicknames="table.seatNicknames"
           :dealer-nickname="table.dealerNicknameSnapshot"
           @sit-dealer="table.sitDealer()"
@@ -1596,16 +1754,19 @@ onUnmounted(() => {
         />
       </div>
 
-      <!-- Mobile / Tablet Slide-over Drawers (< lg) -->
+      <!-- Mobile / Tablet Slide-over Drawers (< lg, opaque shell prevents table text bleed-through) -->
       <Transition name="fade">
         <div
           v-if="mobileDrawer"
-          class="lg:hidden fixed inset-0 z-40 bg-black/70 backdrop-blur-sm flex"
+          class="lg:hidden fixed inset-0 z-40 bg-black/80 backdrop-blur-md flex"
           :class="mobileDrawer === 'right' ? 'justify-end' : 'justify-start'"
           @click.self="mobileDrawer = null"
         >
-          <div class="relative w-[min(340px,88vw)] h-full shadow-2xl flex flex-col">
-            <div class="flex items-center justify-between px-4 py-2.5 bg-slate-950 border-b border-amber-400/20">
+          <div
+            class="relative w-[min(340px,88vw)] h-full bg-[#071015] shadow-2xl flex flex-col"
+            :class="mobileDrawer === 'right' ? 'border-l border-amber-400/25' : 'border-r border-amber-400/25'"
+          >
+            <div class="flex items-center justify-between px-4 py-2.5 bg-[#050c10] border-b border-amber-400/20">
               <span class="text-xs font-extrabold text-amber-200 tracking-wider">
                 {{ mobileDrawer === 'left' ? '📊 牌桌数据与赔率速查' : '📡 实时战况与快捷桌控' }}
               </span>
@@ -1616,7 +1777,7 @@ onUnmounted(() => {
                 ✕
               </button>
             </div>
-            <div class="flex-1 min-h-0 overflow-hidden">
+            <div class="flex-1 min-h-0 overflow-hidden bg-[#071015]">
               <TableLeftPanel
                 v-if="mobileDrawer === 'left'"
                 :state="viewState"
@@ -1644,6 +1805,7 @@ onUnmounted(() => {
                 :pending-action="table.pendingAction"
                 :event-logs="table.eventLogs"
                 :last-settlement="table.lastSettlementSnapshot"
+                :last-settlement-round-seq="table.lastSettlementRoundSeq"
                 :seat-nicknames="table.seatNicknames"
                 :dealer-nickname="table.dealerNicknameSnapshot"
                 @sit-dealer="table.sitDealer()"
@@ -1706,8 +1868,11 @@ onUnmounted(() => {
             <h2 class="text-2xl font-display font-black text-gold-gradient break-all">
               {{ roomMeta?.name || `房间 #${roomId}` }}
             </h2>
-            <span class="px-2.5 py-0.5 rounded-full bg-amber-400/15 border border-amber-400/40 text-xs font-mono font-bold text-amber-200">
-              #{{ roomMeta?.id ?? roomId }}
+            <span
+              v-if="roomMeta?.name"
+              class="px-2.5 py-0.5 rounded-full bg-amber-400/15 border border-amber-400/40 text-xs font-mono font-bold text-amber-200"
+            >
+              #{{ roomMeta.id }}
             </span>
           </div>
           <p class="text-xs text-slate-400 mt-2">请输入房间密码解锁，解锁后可自由观战或快速入座</p>
@@ -1855,6 +2020,8 @@ onUnmounted(() => {
       :dealer="viewState?.dealer ?? table.state.dealer"
       :can-dealer-start="canDealerStart"
       :dealer-summary="dealerConsoleSummary"
+      :dealer-risk="dealerRiskMetrics"
+      :show-dealer-risk="showDealerRiskPopover"
       :is-showdown-animating="table.isShowdownAnimating"
       :showdown-dealer-text="showdownDealerText"
       @place-ante="table.placeAnte"
@@ -1865,7 +2032,8 @@ onUnmounted(() => {
       @toggle-auto-sort="table.toggleAutoSort()"
       @claim-relief="handleClaimRelief"
       @send-reaction="handleSendReaction"
-      @toggle-reactions="showReactions = !showReactions"
+      @toggle-reactions="showReactions = !showReactions; showDealerRiskPopover = false"
+      @toggle-dealer-risk="showDealerRiskPopover = !showDealerRiskPopover; showReactions = false"
       @start-round="table.startRound()"
       @skip-showdown="table.skipShowdown()"
     />
@@ -2178,15 +2346,18 @@ onUnmounted(() => {
             </div>
 
             <div>
-              <label class="block text-xs font-semibold text-slate-300 mb-1">单局最高止损封顶（留空则不封顶）</label>
+              <label class="block text-xs font-semibold text-slate-300 mb-1">单手赔付封顶（每人每局最高可赢，留空不封顶）</label>
               <input
                 v-model="ownerForm.max_loss_per_round"
                 type="number"
-                min="10"
-                placeholder="不封顶"
+                :min="ownerForm.max_ante"
+                placeholder="不封顶（仅按庄家余额爆仓保护）"
                 :disabled="Boolean(table.state && table.state.phase !== 'WAITING')"
                 class="input-field py-2 text-xs font-mono disabled:opacity-50"
               />
+              <p class="mt-1 text-[11px] text-slate-400">
+                采用欧美单手封顶：每位赢家纯利各自独立封顶（6 闲全赢最多赔 6×封顶）
+              </p>
             </div>
 
             <div class="rounded-2xl bg-black/35 border border-white/10 p-3.5 space-y-2.5">
@@ -2304,9 +2475,56 @@ onUnmounted(() => {
               type="button"
               :disabled="ownerDeleting || Boolean(table.state && table.state.phase !== 'WAITING')"
               class="btn btn-danger-ghost px-3.5 py-2 rounded-xl text-xs font-bold shrink-0 disabled:opacity-45"
-              @click="handleOwnerDeleteRoom"
+              @click="requestOwnerDeleteRoom"
             >
               {{ ownerDeleting ? '解散中…' : '🗑️ 解散房间' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- Custom Confirm Dissolve Room Modal -->
+    <Transition name="modal">
+      <div
+        v-if="showConfirmDissolveRoom"
+        class="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+        @click.self="showConfirmDissolveRoom = false"
+      >
+        <div class="modal-panel glass-panel border border-rose-500/45 rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl shadow-black/85">
+          <div class="flex items-start gap-3">
+            <div class="w-10 h-10 rounded-2xl bg-rose-500/15 border border-rose-400/40 flex items-center justify-center text-rose-300 shrink-0">
+              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                <path d="M10 11v6" />
+                <path d="M14 11v6" />
+                <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+              </svg>
+            </div>
+            <div class="min-w-0">
+              <h3 class="text-base font-display font-black text-white">确认永久解散房间</h3>
+              <p class="text-xs text-slate-300 mt-1 leading-relaxed">
+                确定永久解散房间「<span class="text-white font-semibold">{{ displayRoomName }}</span>」吗？解散后将立即关闭牌桌且无法恢复。
+              </p>
+            </div>
+          </div>
+          <div class="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              :disabled="ownerDeleting"
+              class="btn btn-ghost px-4 py-2 rounded-xl text-xs font-semibold disabled:opacity-50"
+              @click="showConfirmDissolveRoom = false"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              :disabled="ownerDeleting"
+              class="btn px-4 py-2 rounded-xl text-xs font-black bg-gradient-to-r from-rose-600 to-rose-500 hover:from-rose-500 hover:to-rose-400 text-white border border-rose-300/40 disabled:opacity-50"
+              @click="confirmOwnerDeleteRoom"
+            >
+              {{ ownerDeleting ? '解散中…' : '确认解散' }}
             </button>
           </div>
         </div>
